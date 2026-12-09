@@ -1,0 +1,41 @@
+{
+  "lab": {
+    "ip": "127.0.0.1/32",
+    "port": 47808,
+    "network": 2000,
+    "ip_network": 1,
+    "router_device_id": 4194302
+  },
+  "devices": [
+    {
+      "device_id": 1001,
+      "mac": 1,
+      "name": "AHU-A",
+      "key": "floor1/ahuA",
+      "objects": [
+        {"type": "analog-value", "name": "Temperature", "instance": 1, "value": 21.5, "units": "degreesCelsius"},
+        {"type": "binary-value", "name": "Running", "instance": 1, "value": false}
+      ]
+    },
+    {
+      "device_id": 1002,
+      "mac": 2,
+      "name": "AHU-B",
+      "key": "floor1/ahuB",
+      "objects": [
+        {"type": "analog-value", "name": "Temperature", "instance": 1, "value": 28.0, "units": "degreesCelsius"},
+        {"type": "binary-value", "name": "Running", "instance": 1, "value": true}
+      ]
+    },
+    {
+      "device_id": 1003,
+      "network": 2001,
+      "mac": 1,
+      "name": "AHU-C",
+      "key": "floor2/ahuA",
+      "objects": [
+        {"type": "analog-value", "name": "Temperature", "instance": 1, "value": 19.0, "units": "degreesCelsius"}
+      ]
+    }
+  ]
+}

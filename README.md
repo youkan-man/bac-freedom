@@ -1,0 +1,208 @@
+# BacFreedom
+
+**1つの IPv4 アドレス・UDP ポートで、複数の独立した BACnet デバイスを動かすための BAC0 パッチ／ローカル試験ツールです。**
+
+共有する UDP エンドポイントの内側に BACnet ルーターと仮想ネットワークを作り、`ネットワーク番号 + 仮想 MAC アドレス` で通信先を区別します。各デバイスには独立した Device object、ポイント、要求応答の管理があります。同じ `analogValue:1` を複数のデバイスに置いても、個別に読み書きできます。
+
+| デバイス | 共有する UDP 入口 | BACnet アドレス | Device instance |
+|---|---|---|---|
+| AHU-A | `127.0.0.1:47808` | `2000:1` | `1001` |
+| AHU-B | `127.0.0.1:47808` | `2000:2` | `1002` |
+| AHU-C | `127.0.0.1:47808` | `2001:1` | `1003` |
+
+AHU-A と AHU-C は仮想 MAC が同じでも、ネットワーク番号で区別できます。`floor1/ahuA` のような任意のキーも付けられます。キーは Python 側の検索用で、BACnet パケットの宛先にはネットワーク番号と仮想 MAC を使います。
+
+## インストール
+
+Python 3.10 以上を使用します。プロジェクトの依存関係は、互換性を検証する BAC0 と BACpypes3 の組み合わせに固定しています。
+
+```bash
+git clone https://github.com/youkan-man/bac-freedom.git
+cd bac-freedom
+python -m venv .venv
+```
+
+Linux / macOS:
+
+```bash
+source .venv/bin/activate
+python -m pip install -e .
+```
+
+Windows PowerShell:
+
+```powershell
+.venv\Scripts\Activate.ps1
+python -m pip install -e .
+```
+
+## まず動かす
+
+同梱設定には、上の表の3台と、それぞれの `Temperature` ポイントが入っています。
+
+```bash
+bac-freedom validate examples/lab.json
+bac-freedom serve examples/lab.json
+```
+
+起動が完了すると、共有 UDP 入口・Device instance・BACnet アドレスを含む JSON を標準出力へ出します。`Ctrl+C` で全デバイスと UDP 接続を終了します。自動試験で実行時間を決める場合は、次のように指定します。
+
+```bash
+bac-freedom serve examples/lab.json --duration 5
+```
+
+別のターミナルから、BAC0 の通常の UDP クライアントで探索・読出しを行えます。
+
+```bash
+python examples/client.py
+```
+
+このクライアントは `127.0.0.1:47809` を使用します。試験対象の仮想デバイス3台が共有する入口は、すべて `127.0.0.1:47808` です。クライアントも同じプロセス内の仮想ノードにすると、追加の UDP ポートを使わずに試験できます。
+
+```bash
+python examples/shared_devices.py
+```
+
+この例は2台に同じ `analogValue:1` を作成し、値を読み、AHU-A だけに書き込み、両方の値を再度読みます。
+
+## BAC0 の実行時パッチと共有モード
+
+`install_patch()` を呼ぶと、`BAC0.start`、`BAC0.lite`、`BAC0.connect` に `shared=lab` を指定できます。共有モードは独立した BAC0 互換インスタンスを返します。`shared` のない起動は元の BAC0 に委譲します。パッチはその Python プロセス内で有効になり、インストール済みパッケージのファイルを書き換えません。`uninstall_patch()` で差替えを解除できます。
+
+固定した BAC0／BACpypes3 の組み合わせで、次の互換修正も適用します。
+
+- I-Am の同期／非同期 API の違いを吸収し、起動時の待機が終わらない問題を解消します。
+- broadcast の受信口を持たない `/32`・一時 UDP ポートのクライアントでは、起動時の自発的な I-Am broadcast を省きます。宛先を指定した Who-Is への応答は継続します。
+- BAC0 の書込み宛先解析を拡張し、通常の外部 BAC0 クライアントからも `2000:0x010203` のような複数バイトの仮想 MAC へ書き込めます。
+
+```python
+import asyncio
+
+import BAC0
+from bacfreedom import Lab, install_patch, uninstall_patch
+
+
+async def main():
+    install_patch()
+    try:
+        async with Lab(ip="127.0.0.1/32", port=47808, network=2000) as lab:
+            async with BAC0.start(
+                shared=lab,
+                deviceId=1001,
+                mac=1,
+                localObjName="AHU-A",
+                key="floor1/ahuA",
+            ) as a:
+                async with BAC0.start(
+                    shared=lab,
+                    deviceId=1002,
+                    mac=2,
+                    localObjName="AHU-B",
+                    key="floor1/ahuB",
+                ) as b:
+                    a.add_analog_value("Temperature", 1, 21.5, units="degreesCelsius")
+                    b.add_analog_value("Temperature", 1, 28.0, units="degreesCelsius")
+
+                    client = lab.device(device_id=1099, mac=99, name="TestClient")
+                    values = await asyncio.gather(
+                        client.read(f"{a.address} analogValue 1 presentValue"),
+                        client.read(f"{b.address} analogValue 1 presentValue"),
+                    )
+                    print(values)
+
+                    await client._write(f"{a.address} analogValue 1 presentValue 23.0 - 8")
+                    print(await client.read(f"{a.address} analogValue 1 presentValue"))
+                    print(await client.read(f"{b.address} analogValue 1 presentValue"))
+    finally:
+        uninstall_patch()
+
+
+asyncio.run(main())
+```
+
+`_write()` は BAC0 の完了待ちできる書込み API です。書込み結果を確認してから次の操作を行う試験では、`await` して使用します。上の指定は優先度8への書込みです。優先値を解除する場合は、同じ優先度へ `null` を書き込みます。
+
+```python
+await client._write(f"{a.address} analogValue 1 presentValue null - 8")
+```
+
+## パッチを使わず明示的に作成する
+
+仮想デバイスの生成だけなら、BAC0 の起動関数を差し替える必要はありません。
+
+```python
+import asyncio
+from bacfreedom import Lab
+
+
+async def main():
+    async with Lab(network=2000) as lab:
+        a = lab.device(device_id=1001, mac=1, name="AHU-A", key="floor1/ahuA")
+        b = lab.device(device_id=1002, mac=1, name="AHU-B", network=2001)
+
+        a.add_analog_value("Temperature", 1, 21.5, units="degreesCelsius")
+        b.add_binary_value("Running", 1, False)
+
+        print(lab.get("floor1/ahuA").address)
+        print(lab.get(1002).address)
+        a["Temperature"].presentValue = 22.0
+
+        await b.aclose()
+        # AHU-A と共有 UDP 入口は引き続き動作します。
+        print(a["Temperature"].presentValue)
+
+
+asyncio.run(main())
+```
+
+`Lab` は同じプロセス・同じ asyncio イベントループで使用します。デバイス単体は `await device.aclose()` または `await lab.remove_device(device)`、全体は `await lab.aclose()` で終了できます。通常は `async with` を使うと、例外発生時にも終了処理が行われます。
+
+仮想 MAC は1・3・6バイトに対応します。Python API で `mac` を省略すると、`device_id + 1` を3バイトで表した固定のアドレスを割り当てます。例えば `device_id=1001` の自動 MAC は `0x0003ea` です。作成順が変わっても同じ値になります。
+
+## 外部クライアントからのアクセス
+
+外部クライアントは、共有 UDP 入口をルーターとして認識し、`2000:1` などの BACnet アドレスにアクセスします。同じプロセス内で通常の BAC0 クライアントを使う場合は、経路を登録できます。
+
+```python
+await lab.register_routes(client)
+value = await client.read("2000:1 analogValue 1 presentValue")
+```
+
+`client` は BAC0 インスタンスまたは BACpypes3 `Application` です。別プロセスからの設定は [examples/client.py](examples/client.py) にあります。
+
+探索には対象ネットワークへの Who-Is、またはグローバル Who-Is を使用します。`127.0.0.1:47808` に対する単純なユニキャスト Who-Is はルーター自身を対象とするため、配下全体の探索とは異なります。ルーターにも Device instance があり、既定値は `4194302` です。
+
+初期値はループバックの `127.0.0.1/32` です。同じ PC 内の試験に使えます。別の PC から接続する場合は、実際にホストへ割り当てられているインターフェースの IPv4 アドレスとプレフィックスを指定し、そのネットワークのクライアントから接続してください。
+
+## 識別と対応範囲
+
+| 項目 | 扱い |
+|---|---|
+| IP・UDP ポート | ルーターが所有し、配下のデバイスで共有 |
+| ネットワーク番号＋仮想 MAC | デバイス間で一意。パケットの振り分けに使用 |
+| Device instance | ルーターを含めて一意。探索とデバイス情報キャッシュに使用 |
+| ポイントの名前・オブジェクト番号 | 同じデバイス内で一意。別デバイスでは同じ値を使用可能 |
+| 任意のキー | `lab.get()` の検索用。BACnet の独自拡張フィールドにはしない |
+| 別プロセスの複数 BAC0 | それぞれが同じ UDP アドレスを直接 bind する構成は対象外 |
+| 通信方式 | BACnet/IPv4 と標準の BACnet ネットワーク層ルーティング |
+
+Device instance だけを変えても、通常の ReadProperty 要求に「宛先デバイスの instance」が含まれるわけではありません。そのため本ツールは、経路情報を持つ独立した BACnet アドレスを各デバイスに割り当てます。仮想 MAC は物理 NIC の MAC アドレスとは別物で、OS 側に IP エイリアスや VLAN を作る必要はありません。
+
+Python API の `add_object()` には BACpypes3 のローカルオブジェクトを追加できます。手軽なポイント作成には `add_analog_value()` と `add_binary_value()` を使ってください。BAC0 の既存 `ObjectFactory` は生成オブジェクトのレジストリをクラスで共有するため、複数デバイスの独立したポイント作成には本ツールのヘルパーを推奨します。
+
+本ツールはローカル試験向けです。BACnet/SC、IPv6、複数プロセス間の自動集約、BACnet 適合認証を提供するものではありません。BAC0 のすべての周辺機能を共有モードで保証するものでもありません。対応 API と設定の詳細は [docs/configuration.md](docs/configuration.md)、構成と終了処理は [docs/architecture.md](docs/architecture.md) を参照してください。
+
+## 開発・検証
+
+```bash
+python -m pip install -e ".[test]"
+pytest
+```
+
+テストでは、独立した BACpypes3 UDP クライアントから探索・読書きし、同じ UDP 送信元で異なる BACnet アドレスを識別できること、同じオブジェクト番号の値が混ざらないこと、デバイス停止後に他のデバイスが動作を続けることを確認します。具体的なテストと結果はリポジトリ内の `tests/` と CI を参照してください。
+
+## 技術的な根拠
+
+- [BAC0: Multiple BAC0 instances on one machine](https://bac0.readthedocs.io/en/stable/connect.html#multiple-bac0-instances-on-one-machine) — 通常の BAC0 はインスタンスごとに BACnet/IP ソケットを持ちます。
+- [BACpypes3 公式 IP-to-VLAN サンプル](https://github.com/JoelBender/BACpypes3/blob/main/samples/ip-to-vlan.py) — 1つの IPv4 ルーターと仮想ネットワーク配下の複数 Application を構成します。
+- [BACpypes3 issue #110](https://github.com/JoelBender/BACpypes3/issues/110) — 同一 IPv4 アドレス・ポートで独立したデバイスを公開する構成について、メンテナーがルーターと仮想 MAC の使用を説明しています。
