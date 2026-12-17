@@ -14,7 +14,7 @@ from typing import Any
 
 from bacpypes3.basetypes import EngineeringUnits
 
-from .identity import parse_mac, validate_device_id, validate_network
+from .identity import allocate_device_id, parse_mac, validate_device_id, validate_network
 
 
 class ConfigurationError(ValueError):
@@ -76,9 +76,9 @@ def _reject_json_constant(value: str) -> None:
 def validate_config(raw: Any) -> dict[str, Any]:
     """Validate the complete configuration before any network socket is opened.
 
-    The result contains defaults, normalized MAC strings, and independent copies
-    of the accepted fields. Unknown fields are errors, including object options
-    which do not apply to the selected object type.
+    The result contains defaults, resolved device IDs, normalized MAC strings,
+    and independent copies of the accepted fields. Unknown fields are errors,
+    including object options which do not apply to the selected object type.
     """
     document = _mapping(raw, "config", {"lab", "devices"})
     _required(document, {"devices"}, "config")
@@ -113,19 +113,33 @@ def validate_config(raw: Any) -> dict[str, Any]:
 
     if not isinstance(document["devices"], list) or not document["devices"]:
         raise ConfigurationError("devices: a non-empty array is required")
+
+    # Reserve explicit IDs across the entire configuration first. An automatic
+    # device earlier in the array must never consume a later device's fixed ID.
     device_ids = {lab["router_device_id"]}
-    addresses: set[tuple[int, bytes]] = set()
-    keys: set[str] = set()
     devices = []
     for index, raw_device in enumerate(document["devices"]):
         location = f"devices[{index}]"
         device = dict(_mapping(raw_device, location, _DEVICE_FIELDS))
-        _required(device, {"device_id", "mac", "name"}, location)
-        device_id = _integer(device["device_id"], f"{location}.device_id", 0, 4194302)
-        validate_device_id(device_id)
-        if device_id in device_ids:
-            raise ConfigurationError(f"{location}.device_id: duplicate device ID {device_id}")
-        device_ids.add(device_id)
+        _required(device, {"mac", "name"}, location)
+        if device.get("device_id") is not None:
+            device_id = _integer(device["device_id"], f"{location}.device_id", 0, 4194302)
+            validate_device_id(device_id)
+            if device_id in device_ids:
+                raise ConfigurationError(f"{location}.device_id: duplicate device ID {device_id}")
+            device_ids.add(device_id)
+        devices.append(device)
+
+    addresses: set[tuple[int, bytes]] = set()
+    keys: set[str] = set()
+    for index, device in enumerate(devices):
+        location = f"devices[{index}]"
+        if device.get("device_id") is None:
+            try:
+                device["device_id"] = allocate_device_id(device_ids)
+            except ValueError as exc:
+                raise ConfigurationError(f"{location}.device_id: {exc}") from exc
+            device_ids.add(device["device_id"])
         device["name"] = _text(device["name"], f"{location}.name")
         if device["name"] == "NetworkPort-1":
             raise ConfigurationError(f"{location}.name: NetworkPort-1 is reserved")
@@ -205,7 +219,6 @@ def validate_config(raw: Any) -> dict[str, Any]:
                     raise ConfigurationError(f"{obj_location}.value: a JSON boolean is required")
             objects.append(obj)
         device["objects"] = objects
-        devices.append(device)
     return {"lab": lab, "devices": devices}
 
 

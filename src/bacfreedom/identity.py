@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from bacpypes3.pdu import RemoteStation
+
+MAX_DEVICE_ID = 4194302
 
 
 def _integer(value: int, name: str, low: int, high: int) -> int:
@@ -16,7 +19,20 @@ def _integer(value: int, name: str, low: int, high: int) -> int:
 
 def validate_device_id(value: int) -> int:
     """The all-ones instance 4194303 is a BACnet wildcard, not a device identity."""
-    return _integer(value, "device_id", 0, 4194302)
+    return _integer(value, "device_id", 0, MAX_DEVICE_ID)
+
+
+def allocate_device_id(unavailable: Collection[int]) -> int:
+    """Return the lowest available positive Device instance without reserving it.
+
+    Callers include the router and every explicit/active device in unavailable.
+    Keeping selection side-effect free means failed creation does not consume an
+    ID. Instance zero remains available for explicit assignments.
+    """
+    for device_id in range(1, MAX_DEVICE_ID + 1):
+        if device_id not in unavailable:
+            return device_id
+    raise ValueError(f"no free device_id available in range 1 to {MAX_DEVICE_ID}")
 
 
 def validate_network(value: int) -> int:

@@ -86,8 +86,6 @@ def _dispatch(original, args, shared, kwargs):
             if new in kwargs:
                 raise TypeError(f"specify only one of {old} and {new}")
             kwargs[new] = kwargs.pop(old)
-    if "device_id" not in kwargs:
-        raise TypeError("shared mode requires deviceId (or device_id)")
     return shared.device(**kwargs)
 
 

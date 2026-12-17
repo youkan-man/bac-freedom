@@ -59,12 +59,16 @@
 
 | フィールド | 必須 | 意味 |
 |---|---|---|
-| `device_id` | はい | Device instance。0〜4194302。ルーターを含めて重複不可 |
+| `device_id` | いいえ | 省略・`null` で自動割当て。明示する場合は0〜4194302の整数。ルーターを含めて重複不可 |
 | `mac` | はい | 仮想 MAC。整数、`"0x010203"`、`"01:02:03"` など。1・3・6バイト。全ゼロはルーター用に予約 |
 | `name` | はい | Device object の名前。空文字不可 |
 | `key` | いいえ | ローカルの検索用キー。指定する場合は空文字・重複不可 |
 | `network` | いいえ | 仮想ネットワーク番号。省略時は `lab.network` |
 | `objects` | いいえ | ポイント定義の配列。省略時は空配列 |
+
+`device_id` の自動割当てでは、ルーターの ID と設定内のすべての明示 ID を先に確保します。その後、配列順で `1〜4194302` の最小の空き番号を割り当てます。後ろの要素や別ネットワークにある明示 ID も避けます。`0` は明示指定で使用できます。真偽値・数値文字列・小数は ID として扱いません。
+
+`bac-freedom validate` の出力では、自動割当て後の整数 ID を確認できます。同じ入力からは同じ結果が得られ、解決済み設定を再検証しても番号は変わりません。実行例は [examples/auto_ids.json](../examples/auto_ids.json) にあります。`name` と `mac` の指定は必要です。
 
 MAC はバイト列として識別します。整数 `1` と `"0x01"` は同じです。`"0x000001"` は3バイトなので、1バイトの `"0x01"` とは異なります。同じ MAC を別ネットワークで使用できます。BACpypes3 クライアントによる NetworkPort の `macAddress` 読出しに対応するため、2・4・5バイトの指定は拒否します。
 
@@ -104,7 +108,7 @@ lab = Lab(
 | `async with Lab(...) as lab` | 起動と終了をまとめて管理 |
 | `await lab.start()` | 明示的な起動 |
 | `await lab.aclose()` | 子デバイス・仮想ネットワーク・UDP 入口の終了 |
-| `lab.device(device_id=..., mac=..., name=..., network=..., key=...)` | 仮想デバイスを作成 |
+| `lab.device(device_id=..., mac=..., name=..., network=..., key=...)` | 仮想デバイスを作成。`device_id` の省略・`None` は自動割当て |
 | `lab.get(key_or_device_id)` | キーまたは Device instance から検索 |
 | `lab.devices` | 現在のデバイス一覧 |
 | `await lab.remove_device(device)` | 指定したデバイスだけを終了 |
@@ -112,13 +116,18 @@ lab = Lab(
 
 新しい仮想ネットワークを追加した後は、必要に応じて `register_routes` を再実行してください。各 Lab の network 番号は、同じ BACnet 通信網内で衝突しない番号を使用します。
 
-Python API では `mac` を省略できます。その場合は `(device_id + 1).to_bytes(3, "big")` を割り当てます。例えば `lab.device(device_id=1001, name="AHU-A")` の MAC は `0x0003ea` です。自動割当ては作成順に依存せず、同じ ID から同じ MAC を再現します。JSON 設定の `mac` は明示的に指定してください。
+Python API の `device_id` を省略するか `None` にすると、同じ Lab 内の全デバイスとルーターを除いて、`1〜4194302` の最小の空き番号を割り当てます。例えば `lab.device(name="AHU-A")` で作成でき、決定した番号は `device.identity.device_id` から取得できます。
+
+Python API では `mac` も省略できます。その場合は、決定した ID から `(device_id + 1).to_bytes(3, "big")` を作ります。例えば `device_id=1001` の MAC は `0x0003ea` です。ID と MAC がともに自動の場合、この MAC が同じネットワークで使用中なら、その ID 候補も飛ばします。明示した ID は変更せず、対応する MAC が使用中なら重複エラーにします。JSON 設定の `mac` は明示的に指定してください。
+
+自動割当ては新規作成時に限ります。既存デバイスの ID は変更せず、削除した ID は後続の新規作成で再利用できます。管理範囲は同じ Lab 内で、外部機器や別 Lab の ID を探索して調整する処理は行いません。
 
 ### 仮想デバイス
 
 | 操作／属性 | 意味 |
 |---|---|
 | `device.identity` | 共有 endpoint、network、mac、device_id、key を持つ識別情報 |
+| `device.identity.device_id` | 自動割当てまたは明示指定で決定した Device instance |
 | `device.address` | `2000:1` 形式の BACnet アドレス |
 | `device.app` | このデバイスの BACpypes3 Application |
 | `device.this_application.app` | BAC0 の既存コード向けの参照 |
@@ -145,6 +154,8 @@ device = BAC0.start(
 ```
 
 `BAC0.lite`、`BAC0.connect` も同じ共有モードを受け付けます。`Lab` が IPv4 接続を所有するため、各仮想デバイスのために別 IP や UDP ポートを用意する必要はありません。
+
+共有モードでは `deviceId` または `device_id` を省略できます。`None` も自動割当てです。例えば `BAC0.start(shared=lab, localObjName="AHU-A")` で ID と MAC を自動設定して作成できます。
 
 このパッチは明示的に有効化する実行時パッチです。`import bacfreedom` だけでは BAC0 を変更しません。`install_patch()` は起動関数に加えて、次の2つの処理を差し替えます。
 

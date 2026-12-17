@@ -7,7 +7,13 @@ import asyncio
 from bacpypes3.pdu import RemoteBroadcast
 
 from .device import VirtualDevice
-from .identity import DeviceIdentity, parse_mac, validate_device_id, validate_network
+from .identity import (
+    DeviceIdentity,
+    allocate_device_id,
+    parse_mac,
+    validate_device_id,
+    validate_network,
+)
 from .transport import SharedTransport
 
 
@@ -81,7 +87,7 @@ class Lab:
     def device(
         self,
         *,
-        device_id,
+        device_id=None,
         mac=None,
         name=None,
         network=None,
@@ -90,10 +96,23 @@ class Lab:
         description="",
     ) -> VirtualDevice:
         self._ensure_open()
-        device_id = validate_device_id(device_id)
         network = self.network if network is None else validate_network(network)
+        if device_id is None:
+            unavailable = set(self._devices) | {self.router_device_id}
+            if mac is None:
+                # Avoid choosing an ID whose default MAC is already occupied by
+                # a manually addressed device on this network. Length matters:
+                # a one-byte MAC and a padded three-byte MAC are distinct.
+                unavailable.update(
+                    int.from_bytes(address, "big") - 1
+                    for (number, address) in self._routes
+                    if number == network and len(address) == 3
+                )
+            device_id = allocate_device_id(unavailable)
+        else:
+            device_id = validate_device_id(device_id)
         if mac is None:
-            # Predictable across runs and independent of insertion order.
+            # Derived from the selected ID; explicit IDs keep stable MACs.
             mac = (device_id + 1).to_bytes(3, "big")
         mac = parse_mac(mac)
         identity = DeviceIdentity(self.endpoint, network, mac, device_id, key)

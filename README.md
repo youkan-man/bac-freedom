@@ -65,6 +65,30 @@ python examples/shared_devices.py
 
 この例は2台に同じ `analogValue:1` を作成し、値を読み、AHU-A だけに書き込み、両方の値を再度読みます。
 
+## Python の依存性注入で使う
+
+`BacnetService` をアプリケーションの組立て箇所で1つ作り、利用側のコンストラクタには `BacnetServiceProtocol` として渡せます。サービスの生成時には通信を開始せず、所有者が `async with service` で起動・終了します。各利用側は同じサービスを共有して、デバイスの作成・検索・探索を行います。
+
+```python
+from bacfreedom import BacnetServiceProtocol
+
+
+class EquipmentSetup:
+    def __init__(self, bacnet: BacnetServiceProtocol) -> None:
+        self._bacnet = bacnet
+
+    def create(self):
+        return self._bacnet.create_device(name="AHU-A", key="ahu/a")
+```
+
+標準ライブラリを使って2つの利用側へ同じサービスを注入し、自動割当てしたデバイス間で実際に読み出す例を用意しています。
+
+```bash
+python examples/dependency_injection.py
+```
+
+アプリケーション単位のリソース管理、コンテナ向けのプロバイダー、モックへの差替えは [依存性注入のガイド](docs/dependency-injection.md) を参照してください。
+
 ## BAC0 の実行時パッチと共有モード
 
 `install_patch()` を呼ぶと、`BAC0.start`、`BAC0.lite`、`BAC0.connect` に `shared=lab` を指定できます。共有モードは独立した BAC0 互換インスタンスを返します。`shared` のない起動は元の BAC0 に委譲します。パッチはその Python プロセス内で有効になり、インストール済みパッケージのファイルを書き換えません。`uninstall_patch()` で差替えを解除できます。
@@ -157,7 +181,41 @@ asyncio.run(main())
 
 `Lab` は同じプロセス・同じ asyncio イベントループで使用します。デバイス単体は `await device.aclose()` または `await lab.remove_device(device)`、全体は `await lab.aclose()` で終了できます。通常は `async with` を使うと、例外発生時にも終了処理が行われます。
 
-仮想 MAC は1・3・6バイトに対応します。Python API で `mac` を省略すると、`device_id + 1` を3バイトで表した固定のアドレスを割り当てます。例えば `device_id=1001` の自動 MAC は `0x0003ea` です。作成順が変わっても同じ値になります。
+仮想 MAC は1・3・6バイトに対応します。Python API で `mac` を省略すると、割り当てられた Device ID の `device_id + 1` を3バイトで表したアドレスを使います。例えば `device_id=1001` の自動 MAC は `0x0003ea` です。同じ ID からは同じ MAC が得られます。
+
+## Device ID の自動割当て
+
+`lab.device()` の `device_id`、共有モードの `BAC0.start()` の `deviceId` は省略できます。`None` を指定した場合も自動割当てになります。
+
+```python
+import asyncio
+from bacfreedom import Lab
+
+
+async def main():
+    async with Lab() as lab:
+        a = lab.device(name="AHU-A")
+        b = lab.device(device_id=None, name="AHU-B")
+        print(a.identity.device_id, b.identity.device_id)  # 1 2
+
+        await a.aclose()
+        c = lab.device(name="AHU-C")
+        print(c.identity.device_id, b.identity.device_id)  # 1 2
+
+
+asyncio.run(main())
+```
+
+自動割当ては `1〜4194302` の最小の空き番号を使い、同じ Lab の全ネットワークにあるデバイスとルーターの ID を避けます。ID と MAC を両方省略した場合は、その ID から作る MAC が同じネットワークで使用中なら次の候補へ進みます。明示した ID は保持し、`0` も明示指定できます。実際の番号は `device.identity.device_id` で取得できます。
+
+割当ては新規デバイスの作成時に行います。動作中のデバイスを再採番せず、削除済みの ID は後から作るデバイスで再利用できます。割当て範囲は同じ Lab 内です。
+
+JSON 設定も `device_id` の省略・`null` に対応します。設定全体の明示 ID を先に確保してから、配列順で自動割当てします。次の例では、後ろに書かれた固定 ID `1` を避け、先頭から `2`、`3`、`1` を割り当てます。`name` と `mac` は JSON では引き続き必要です。
+
+```bash
+bac-freedom validate examples/auto_ids.json
+bac-freedom serve examples/auto_ids.json --duration 5
+```
 
 ## 外部クライアントからのアクセス
 

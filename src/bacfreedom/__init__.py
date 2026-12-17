@@ -4,10 +4,14 @@ from .device import VirtualDevice
 from .identity import DeviceIdentity
 from .lab import Lab
 from .patch import install_patch, is_patched, uninstall_patch
+from .service import BacnetService, BacnetServiceProtocol, BacnetSettings
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "BacnetService",
+    "BacnetServiceProtocol",
+    "BacnetSettings",
     "DeviceIdentity",
     "Lab",
     "VirtualDevice",

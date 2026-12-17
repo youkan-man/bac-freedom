@@ -1,0 +1,32 @@
+{
+  "lab": {
+    "ip": "127.0.0.1/32",
+    "port": 47808,
+    "network": 2000
+  },
+  "devices": [
+    {
+      "mac": 1,
+      "name": "Automatic-A",
+      "objects": [
+        {"type": "analog-value", "name": "Temperature", "instance": 1, "value": 21.5, "units": "degreesCelsius"}
+      ]
+    },
+    {
+      "device_id": null,
+      "mac": 2,
+      "name": "Automatic-B",
+      "objects": [
+        {"type": "analog-value", "name": "Temperature", "instance": 1, "value": 28.0, "units": "degreesCelsius"}
+      ]
+    },
+    {
+      "device_id": 1,
+      "mac": 3,
+      "name": "Fixed-ID-1",
+      "objects": [
+        {"type": "analog-value", "name": "Temperature", "instance": 1, "value": 19.0, "units": "degreesCelsius"}
+      ]
+    }
+  ]
+}
