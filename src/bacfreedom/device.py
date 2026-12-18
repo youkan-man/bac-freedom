@@ -20,7 +20,7 @@ from BAC0.scripts.Lite import Lite
 from bacpypes3.basetypes import PropertyIdentifier
 from bacpypes3.local.analog import AnalogValueObject
 from bacpypes3.local.binary import BinaryValueObject
-from bacpypes3.object import DeviceObject, NetworkPortObject, Object
+from bacpypes3.object import AccumulatorObject, DeviceObject, NetworkPortObject, Object
 from bacpypes3.pdu import (
     Address,
     GlobalBroadcast,
@@ -29,9 +29,10 @@ from bacpypes3.pdu import (
     LocalStation,
     RemoteBroadcast,
 )
-from bacpypes3.primitivedata import Null, ObjectIdentifier
+from bacpypes3.primitivedata import Null, ObjectIdentifier, Unsigned
 
 from .identity import DeviceIdentity
+from .objects import validate_count
 
 if TYPE_CHECKING:
     from .lab import Lab
@@ -118,6 +119,9 @@ class VirtualDevice(Lite):
         self._running_cov_tasks = {}
         self._next_cov_id = 0
         self._owned_tasks: set[asyncio.Task] = set()
+        self._pulse_remainders: weakref.WeakKeyDictionary[
+            AccumulatorObject, tuple[Unsigned, int, int, int]
+        ] = weakref.WeakKeyDictionary()
         self.database = None
         self.bokehserver = False
         self._initialized = True
@@ -188,6 +192,11 @@ class VirtualDevice(Lite):
     def add_binary_value(self, name, instance, value, *, writable=True) -> BinaryValueObject:
         return self.objects.binary_value(name, value, instance=instance, writable=writable)
 
+    def add_accumulator(
+        self, name: str, instance: int | None = None, value: int = 0, **properties: Any
+    ) -> AccumulatorObject:
+        return self.objects.accumulator(name, value, instance=instance, **properties)
+
     def __getitem__(self, key):
         if isinstance(key, tuple):
             key = ObjectIdentifier(key)
@@ -208,7 +217,44 @@ class VirtualDevice(Lite):
 
     def set_value(self, point: _LocalPoint, value: Any) -> None:
         """Update a local point, including simulated inputs, using its native setter."""
-        self._local_point(point).presentValue = value
+        obj = self._local_point(point)
+        if isinstance(obj, AccumulatorObject):
+            if obj.maxPresValue is not None:
+                validate_count(value, obj.maxPresValue, "presentValue")
+            self._pulse_remainders.pop(obj, None)
+        obj.presentValue = value
+
+    def add_pulses(self, point: _LocalPoint, pulses: int = 1) -> Unsigned:
+        """Simulate physical pulses, retaining fractional counts across calls."""
+        obj = self._local_point(point)
+        if not isinstance(obj, AccumulatorObject):
+            raise TypeError("add_pulses requires an AccumulatorObject")
+        if isinstance(pulses, bool) or not isinstance(pulses, int) or pulses < 0:
+            raise ValueError("pulses must be a nonnegative integer")
+        if obj.presentValue is None or obj.maxPresValue is None:
+            raise ValueError("initialize presentValue and maxPresValue before adding pulses")
+        if obj.outOfService or not pulses:
+            return obj.presentValue
+
+        multiplier, divisor = 1, 1
+        if obj.prescale is not None:
+            multiplier, divisor = obj.prescale.multiplier, obj.prescale.moduloDivide
+            if not multiplier or not divisor:
+                raise ValueError("prescale requires a positive multiplier and moduloDivide")
+
+        # A native assignment (including WriteProperty) replaces the Unsigned
+        # instance. Keep the fraction only while the count and ratio are intact.
+        previous = self._pulse_remainders.get(obj)
+        carry = 0
+        if previous and previous[0] is obj.presentValue and previous[1:3] == (multiplier, divisor):
+            carry = previous[3]
+        increment, remainder = divmod(carry + pulses * multiplier, divisor)
+        obj.presentValue = (obj.presentValue + increment) % (obj.maxPresValue + 1)
+        if remainder:
+            self._pulse_remainders[obj] = (obj.presentValue, multiplier, divisor, remainder)
+        else:
+            self._pulse_remainders.pop(obj, None)
+        return obj.presentValue
 
     def _peer_address(self, point: Object) -> Address:
         self._ensure_open()

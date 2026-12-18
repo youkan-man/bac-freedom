@@ -24,6 +24,10 @@ async def main() -> None:
             rooms[device] = device.objects["Room"]
             add_diagnostics(device.objects, device.localObjName)
         b.set_value(rooms[b], 28.0)
+        meter = b.objects["Energy"]
+        b.add_pulses(meter, 7)
+        b.add_pulses(meter, 18)
+        assert b.get_value(meter) == 1202
 
         # Outdoor reserves analog-input 1, so Room is assigned 2 on both devices.
         client = service.create_device(name="Reader")
@@ -32,6 +36,12 @@ async def main() -> None:
             value = await client.read_value(room)
             print(device.localObjName, device.address, room.objectIdentifier, float(value))
             assert value == device.get_value(room) == (21.5 if device is a else 28.0)
+            energy = device.objects["Energy"]
+            count = await client.read_value(energy)
+            assert count == (1200 if device is a else 1202)
+            print(
+                device.localObjName, energy.objectIdentifier, count * energy.scale.floatScale, "kWh"
+            )
 
 
 if __name__ == "__main__":

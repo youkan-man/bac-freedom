@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, TypeVar
 
 from BAC0.core.devices.local.object import CharacterStringValueObject
+from bacpypes3.basetypes import Prescale, Scale
 from bacpypes3.local.analog import AnalogInputObject, AnalogOutputObject, AnalogValueObject
 from bacpypes3.local.binary import BinaryInputObject, BinaryOutputObject, BinaryValueObject
 from bacpypes3.local.multistate import (
@@ -13,11 +14,18 @@ from bacpypes3.local.multistate import (
     MultiStateOutputObject,
     MultiStateValueObject,
 )
-from bacpypes3.object import DeviceObject, NetworkPortObject, Object
+from bacpypes3.object import AccumulatorObject, DeviceObject, NetworkPortObject, Object
 from bacpypes3.primitivedata import ObjectIdentifier, ObjectType
 
 from .device import VirtualDevice
-from .objects import build_point, native_units, next_instance, resolve_objects, validate_instance
+from .objects import (
+    build_point,
+    native_units,
+    next_instance,
+    point_options,
+    resolve_objects,
+    validate_instance,
+)
 
 _T = TypeVar("_T", bound=Object)
 
@@ -118,11 +126,31 @@ class ObjectFactory:
         properties: dict[str, Any],
     ) -> Any:
         spec = dict(type=kind, name=name, value=value, instance=instance, writable=writable)
-        for field in ("units", "states", "description"):
-            if field in properties:
-                spec[field] = properties.pop(field)
+        for field in properties.keys() & point_options(kind):
+            spec[field] = properties.pop(field)
         resolved = self._resolve([spec])[0]
         return self.add(build_point(resolved, **properties), writable=writable)
+
+    def accumulator(
+        self,
+        name: str,
+        value: int = 0,
+        *,
+        units: str | int = "noUnits",
+        scale: float | Scale | Mapping[str, float] = 1.0,
+        prescale: tuple[int, int] | Prescale | Mapping[str, int] | None = None,
+        max_pres_value: int | None = None,
+        instance: int | None = None,
+        writable: bool = False,
+        **properties: Any,
+    ) -> AccumulatorObject:
+        """Register a pulse counter. Scalar scale is a multiplier, not a decimal exponent."""
+        properties.update(units=native_units(units), scale=scale)
+        if prescale is not None:
+            properties["prescale"] = prescale
+        if max_pres_value is not None:
+            properties["max_pres_value"] = max_pres_value
+        return self._point("accumulator", name, value, instance, writable, properties)
 
     def analog_input(
         self,

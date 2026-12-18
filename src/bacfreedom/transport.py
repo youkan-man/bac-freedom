@@ -25,14 +25,14 @@ from bacpypes3.apdu import (
 from bacpypes3.app import Application
 from bacpypes3.basetypes import ErrorType, ObjectPropertyReference, PropertyIdentifier
 from bacpypes3.comm import ApplicationServiceElement, Server, bind
-from bacpypes3.errors import PropertyError
+from bacpypes3.errors import InvalidTag, PropertyError
 from bacpypes3.ipv4.bvll import BVLLCodec
 from bacpypes3.ipv4.service import BIPNormal, UDPMultiplexer
 from bacpypes3.local.device import DeviceObject
 from bacpypes3.local.networkport import NetworkPortObject
-from bacpypes3.object import Object
+from bacpypes3.object import AccumulatorObject, Object
 from bacpypes3.pdu import PDU, Address, IPv4Address, LocalBroadcast, LocalStation, RemoteStation
-from bacpypes3.primitivedata import ObjectIdentifier, ObjectType
+from bacpypes3.primitivedata import ObjectIdentifier, ObjectType, Unsigned
 from bacpypes3.service.device import WHO_HAS_TIMEOUT, WHO_IS_TIMEOUT
 from bacpypes3.vlan import VirtualNetwork
 
@@ -86,19 +86,42 @@ class _ManagedApplication(Application):
         super().delete_object(obj)
         self._read_only.discard(obj)
 
-    def _write_denied(self, oid: ObjectIdentifier, prop: PropertyIdentifier) -> bool:
+    def _write_error(
+        self, oid: ObjectIdentifier, prop: PropertyIdentifier, value: Any
+    ) -> str | None:
         obj = self.get_object_id(oid)
         if obj is None:
-            return False  # BACpypes3 handles unknown objects.
-        if obj is self.device_object:
-            return prop in _DEVICE_IDENTITY
-        if isinstance(obj, NetworkPortObject):
-            return prop in _PORT_IDENTITY
-        return obj in self._read_only
+            return None  # BACpypes3 handles unknown objects.
+        if obj in self._read_only:
+            return "writeAccessDenied"
+        if obj is self.device_object and prop in _DEVICE_IDENTITY:
+            return "writeAccessDenied"
+        if isinstance(obj, NetworkPortObject) and prop in _PORT_IDENTITY:
+            return "writeAccessDenied"
+        if isinstance(obj, AccumulatorObject):
+            # The native object validates Unsigned but has no local mixin
+            # enforcing the configured counter limit or protecting its identity.
+            if prop in _DEVICE_IDENTITY or prop in (
+                PropertyIdentifier.objectType,
+                PropertyIdentifier.propertyList,
+                PropertyIdentifier.maxPresValue,
+            ):
+                return "writeAccessDenied"
+            if prop == PropertyIdentifier.presentValue and obj.maxPresValue is not None:
+                try:
+                    count = value.cast_out(Unsigned)
+                except (InvalidTag, ValueError, TypeError):
+                    return "invalidDataType"
+                if count > obj.maxPresValue:
+                    return "valueOutOfRange"
+        return None
 
     async def do_WritePropertyRequest(self, apdu: WritePropertyRequest) -> None:
-        if self._write_denied(apdu.objectIdentifier, apdu.propertyIdentifier):
-            raise PropertyError("writeAccessDenied")
+        error = self._write_error(
+            apdu.objectIdentifier, apdu.propertyIdentifier, apdu.propertyValue
+        )
+        if error:
+            raise PropertyError(error)
         await super().do_WritePropertyRequest(apdu)
 
     async def do_WritePropertyMultipleRequest(self, apdu: WritePropertyMultipleRequest) -> None:
@@ -109,9 +132,10 @@ class _ManagedApplication(Application):
             if oid == (ObjectType.device, 4194303):
                 oid = self.device_object.objectIdentifier
             for prop in spec.listOfProperties:
-                if self._write_denied(oid, prop.propertyIdentifier):
+                error = self._write_error(oid, prop.propertyIdentifier, prop.propertyValue)
+                if error:
                     raise WritePropertyMultipleError(
-                        errorType=ErrorType(errorClass="property", errorCode="writeAccessDenied"),
+                        errorType=ErrorType(errorClass="property", errorCode=error),
                         firstFailedWriteAttempt=ObjectPropertyReference(
                             objectIdentifier=oid,
                             propertyIdentifier=prop.propertyIdentifier,

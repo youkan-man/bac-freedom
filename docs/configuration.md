@@ -80,14 +80,17 @@ CLI と Python の `device.objects.create_many()` には同じ定義を渡せま
 
 | フィールド | 必須／既定値 | 意味 |
 |---|---|---|
-| `type` | 必須 | [対応する10種類](#オブジェクトの登録) の JSON 名 |
+| `type` | 必須 | [対応するオブジェクト](#オブジェクトの登録) の JSON 名 |
 | `name` | 必須 | ポイント名。同一デバイス内で重複不可 |
 | `instance` | 自動 | 省略・`null` は自動採番。明示指定は 0〜4194302 の整数 |
-| `value` | 必須 | アナログは BACnet Real の範囲の有限な数値、バイナリは真偽値、多状態は 1 から状態数までの整数、文字列は文字列 |
-| `units` | アナログのみ、`noUnits` | BACnet EngineeringUnits の名前。例として `degreesCelsius`、`percent` |
+| `value` | 必須 | アナログは BACnet Real の範囲の有限な数値、バイナリは真偽値、多状態は 1 から状態数までの整数、文字列は文字列、積算計は 0 から上限までの整数 |
+| `units` | アナログと積算計、`noUnits` | BACnet EngineeringUnits の名前。例として `degreesCelsius`、`percent`、`kilowattHours` |
+| `scale` | 積算計のみ、`1.0` | 1 カウントの倍率または BACnet Scale の選択肢 |
+| `prescale` | 積算計のみ、省略時は等倍 | パルス数からカウントへの変換比 |
+| `max_pres_value` | 積算計のみ、`4294967295` | カウント上限。標準名 `maxPresValue` でも指定可能 |
 | `states` | 多状態のみ必須 | 状態名の配列または状態数（1〜65535）。配列の先頭が値 1 |
 | `description` | ポイント名 | オブジェクトの説明文 |
-| `writable` | 入力は `false`、他は `true` | `false` で通信経由の書き込みを拒否。ローカルの値は更新可能 |
+| `writable` | 入力と積算計は `false`、他は `true` | `false` で通信経由の書き込みを拒否。ローカルの値は更新可能 |
 
 同じデバイス内では種類と番号の組が一意です。自動採番では、登録済みの番号と定義全体の固定番号を確保し、定義順に種類ごとに 1 から最小の空き番号を選びます。別のデバイスでは同じ名前・番号を使えます。`NetworkPort-1` とデバイス自身の名前は予約済みです。`bac-freedom validate` で起動前に採番結果を確認できます。
 
@@ -136,6 +139,8 @@ Python API では `mac` も省略できます。その場合は、決定した I
 | `device.objects` | このデバイスに登録するための `bacfreedom.ObjectFactory` |
 | `device.add_analog_value(name, instance, value, units=..., writable=...)` | 独立したアナログポイントを追加 |
 | `device.add_binary_value(name, instance, value, writable=...)` | 独立したバイナリポイントを追加 |
+| `device.add_accumulator(name, instance, value, **properties)` | 積算計を追加。番号と初期値は省略可能 |
+| `device.add_pulses(point, pulses=1)` | ローカルの積算計に模擬パルスを入力し、更新後の値を返す |
 | `device.add_object(obj, *, writable=True)` | BAC0・BACpypes3 のローカルオブジェクトを登録し、同じインスタンスを返す |
 | `device["Temperature"]` | 名前によるローカルオブジェクトの参照 |
 | `await device.read("2000:2 analogValue 1 presentValue")` | BAC0 形式の読出し |
@@ -176,8 +181,9 @@ Python API では `mac` も省略できます。その場合は、決定した I
 | `points.multistate_output("Select", 2, states=["Off", "On"])` | `multi-state-output` | `MultiStateOutputObject` |
 | `points.multistate_value("Mode", 1, states=["Off", "Cool", "Heat"])` | `multi-state-value` | `MultiStateValueObject` |
 | `points.character_string("Label", "設備A")` | `characterstring-value` | BAC0 の `CharacterStringValueObject` |
+| `points.accumulator("Energy", 1200, units="kilowattHours")` | `accumulator` | BACpypes3 の `AccumulatorObject` |
 
-第 2 引数は初期値です。省略するとアナログは `0.0`、バイナリは `False`、多状態は `1`、文字列は空文字になります。固定番号は `instance=10`、書き込み可否は `writable=False` のように指定します。Python の個別作成では `covIncrement=0.25` などの標準プロパティもキーワードで指定できます。
+第 2 引数は初期値です。省略するとアナログは `0.0`、バイナリは `False`、多状態は `1`、文字列は空文字、積算計は `0` になります。固定番号は `instance=10`、書き込み可否は `writable=False` のように指定します。Python の個別作成では `covIncrement=0.25` などの標準プロパティもキーワードで指定できます。
 
 `points["Room"]`、`points["analog-input", 1]`、`points["analogInput", 1]` で登録したインスタンスを参照できます。番号・名前は Application の現在の登録内容を使います。`for obj in points` では Device と Network Port も含めて列挙します。
 
@@ -206,6 +212,32 @@ assert points.add(other) is other
 | `add_binary_value()` / `binary-value` | `bacpypes3.local.binary.BinaryValueObjectCmd` | `bacpypes3.local.binary.BinaryValueObject` |
 
 ルーターと各デバイスには `bacpypes3.local.device.DeviceObject` と `bacpypes3.local.networkport.NetworkPortObject` を使用します。これらの識別情報や経路を変更する要求と、読取専用ポイントへの書き込みは Application が `writeAccessDenied` で拒否します。`WritePropertyMultiple` に禁止対象が含まれる場合は、値を変更する前に最初の禁止対象を `firstFailedWriteAttempt` で返します。許可した要求の型変換、優先度制御、値の更新は BACpypes3 が処理します。
+
+### 積算計の設定
+
+`points.accumulator()` が返す `bacpypes3.object.AccumulatorObject` はそのまま `get_value`、`set_value`、`read_value`、`write_value` に渡せます。[設定例](../examples/object_factory.json) と同じ電力量計を標準型で作る例です。
+
+```python
+from bacpypes3.basetypes import Prescale, Scale
+
+energy = device.objects.accumulator(
+    "Energy",
+    1200,
+    units="kilowattHours",
+    scale=Scale(floatScale=0.01),
+    prescale=Prescale(multiplier=1, moduloDivide=10),
+    maxPresValue=999999,
+)
+device.add_pulses(energy, 25)
+assert await client.read_value(energy) == 1202
+device.add_pulses(energy, 5)
+assert device.get_value(energy) == 1203
+```
+
+- `prescale=(1, 10)` は 10 パルスにつき 1 カウントです。JSON では `[1, 10]` または `{"multiplier": 1, "moduloDivide": 10}` を指定します。両方とも正の 32 ビット整数です。端数は機器とポイントごとに次回へ繰り越します。パルスの加算で上限を超えると 0 に戻り、残りを加算します。`outOfService=True` の間は模擬パルスを無視します。
+- `presentValue` は換算前の `Unsigned` です。`scale=0.01` と `{"floatScale": 0.01}` は読出し値に 0.01 を掛けます。`{"integerScale": -2}` または `Scale(integerScale=-2)` は 10 の -2 乗を掛けます。換算は読み手が行います。
+- `max_pres_value` は 0〜4294967295 で指定します。初期値と `set_value` での直接指定は 0〜上限の整数に限ります。`writable=True` で BACnet 経由の積算値設定を許可できます。範囲外は `valueOutOfRange` になります。積算値を設定し直すとパルスの端数もリセットされます。
+- `add_pulses` で入力した分だけ積算します。自動のパルス発生、パルスレートの算出は行いません。使用中の BACpypes3 版では積算計に COV 通知の実装がないため、現在値は `read_value` で読み出してください。
 
 ### BAC0 起動関数へのパッチ
 

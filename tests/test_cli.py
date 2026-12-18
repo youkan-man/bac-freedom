@@ -43,8 +43,10 @@ def test_factory_example_resolves_fixed_and_automatic_instances_before_startup()
         ("Setpoint", 1, True),
         ("Start", 1, True),
         ("Mode", 1, True),
+        ("Energy", 1, False),
     ]
     assert validate_config(config) == config
+    assert validate_config(json.loads(json.dumps(config))) == config
 
 
 @pytest.mark.parametrize(

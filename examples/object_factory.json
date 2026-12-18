@@ -8,7 +8,16 @@
         {"type": "analog-input", "name": "Outdoor", "instance": 1, "value": 12.0, "units": "degreesCelsius"},
         {"type": "analog-value", "name": "Setpoint", "value": 23.0, "units": "degreesCelsius"},
         {"type": "binary-output", "name": "Start", "value": false},
-        {"type": "multi-state-value", "name": "Mode", "states": ["Off", "Cool", "Heat"], "value": 2}
+        {"type": "multi-state-value", "name": "Mode", "states": ["Off", "Cool", "Heat"], "value": 2},
+        {
+          "type": "accumulator",
+          "name": "Energy",
+          "value": 1200,
+          "units": "kilowattHours",
+          "scale": 0.01,
+          "prescale": {"multiplier": 1, "moduloDivide": 10},
+          "max_pres_value": 999999
+        }
       ]
     }
   ]

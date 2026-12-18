@@ -99,9 +99,35 @@ async def main():
 asyncio.run(main())
 ```
 
-`instance` は種類ごとに各デバイスで 1 から自動採番します。番号を固定する場合は `points.analog_input("Outdoor", 12.0, instance=10)` のように指定します。名前や明示した番号が重複した場合はエラーになります。入力は既定で遠隔書き込みを拒否し、Python からは値を更新できます。
+`instance` は種類ごとに各デバイスで 1 から自動採番します。番号を固定する場合は `points.analog_input("Outdoor", 12.0, instance=10)` のように指定します。名前や明示した番号が重複した場合はエラーになります。入力と積算計は既定で遠隔書き込みを拒否し、Python からは値を更新できます。
 
 手元のデバイスでは `device.get_value("Room")` のように名前でも参照できます。別の仮想デバイスからは、同じ Lab 内で現在登録されているインスタンスを渡します。登録し直した場合は新しいインスタンスを使ってください。[値の読み書きと優先度](docs/configuration.md#値の読み書きと優先度) に詳しい動作をまとめています。
+
+### 積算計の試験
+
+`device.objects.accumulator()` は BACpypes3 標準の `AccumulatorObject` を返します。上の例の `device` と `client` を使い、10 パルスで 1 カウント、1 カウントで 0.01 kWh の電力量計を試せます。
+
+```python
+energy = device.objects.accumulator(
+    "Energy",
+    1200,
+    units="kilowattHours",
+    scale=0.01,
+    prescale=(1, 10),
+    max_pres_value=999999,
+)
+device.add_pulses(energy, 7)
+device.add_pulses(energy, 18)
+count = await client.read_value(energy)
+assert count == 1202
+print(f"{count * energy.scale.floatScale:.2f} kWh")  # 12.02 kWh
+device.add_pulses(energy, 5)
+assert device.get_value(energy) == 1203
+```
+
+積算値は符号なし整数です。換算係数、端数、上限の扱いは [積算計の設定](docs/configuration.md#積算計の設定) を参照してください。
+
+### 複数のデバイスに同じ定義を使う
 
 同じポイント定義を複数台に使う場合は、各デバイスの `objects.create_many(定義のリスト)` に渡します。[実行例](examples/object_factory.py) は [同じ JSON](examples/object_factory.json) を 2 台に適用して値を読み分けます。JSON 単体での起動も可能です。
 
