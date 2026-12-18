@@ -37,7 +37,7 @@ from bacfreedom import BacnetService, BacnetSettings
 async def run(service: BacnetService, catalog: DeviceCatalog) -> None:
     async with service:
         device = service.create_device(name="AHU-A", key="ahu/a")
-        device.add_analog_value("Temperature", 1, 21.5, units="degreesCelsius")
+        device.objects.analog_value("Temperature", 21.5, units="degreesCelsius")
         print(catalog.device_id_for("ahu/a"))
 
 
@@ -58,6 +58,8 @@ python examples/dependency_injection.py
 ```
 
 `EquipmentSetup` が2台の仮想デバイスを作成し、`TemperatureReader` が同じサービスから両方を検索して読み出します。後者も仮想クライアントを作るため、デバイス用の UDP ポートを追加する必要はありません。2台には同じ `analogValue:1` を置き、一方を別の仮想ネットワークにしています。
+
+サービスはアプリケーション全体で共有し、[ObjectFactory](configuration.md#オブジェクトの登録) はデバイスごとの `device.objects` を使います。機器ごとにポイントを定義する関数には、その機器の `device.objects` だけを渡せます。
 
 3台の Device ID と MAC は自動割当てです。読出しは各デバイスの BACnet アドレスを通る実際の要求応答で行います。結果と割当てられた ID を出力し、コンテキスト終了時に全デバイスが閉じたことも確認します。
 

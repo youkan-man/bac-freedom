@@ -65,6 +65,45 @@ python examples/shared_devices.py
 
 この例は2台に同じ `analogValue:1` を作成し、値を読み、AHU-A だけに書き込み、両方の値を再度読みます。
 
+## ポイントを作成する
+
+各デバイスの `device.objects` で作成すると、そのデバイスへ即時に登録されます。戻り値は BAC0 または BACpypes3 の標準オブジェクトです。
+
+```python
+import asyncio
+
+from bacfreedom import BacnetService
+
+
+async def main():
+    async with BacnetService() as service:
+        device = service.create_device(name="AHU-A")
+        points = device.objects
+        room = points.analog_input("Room", 21.5, units="degreesCelsius")
+        points.analog_value("Setpoint", 23.0, units="degreesCelsius")
+        points.binary_output("Start")
+        points.multistate_value("Mode", 2, states=["停止", "冷房", "暖房"])
+
+        room.presentValue = 22.0
+        assert points["Room"] is points["analog-input", 1] is room
+        print(room.objectIdentifier, room.presentValue)
+
+
+asyncio.run(main())
+```
+
+`instance` は種類ごとに各デバイスで 1 から自動採番します。番号を固定する場合は `points.analog_input("Outdoor", 12.0, instance=10)` のように指定します。名前や明示した番号が重複した場合はエラーになります。入力は既定で遠隔書き込みを拒否し、Python からは値を更新できます。
+
+同じポイント定義を複数台に使う場合は、各デバイスの `objects.create_many(定義のリスト)` に渡します。[実行例](examples/object_factory.py) は [同じ JSON](examples/object_factory.json) を 2 台に適用して値を読み分けます。JSON 単体での起動も可能です。
+
+```bash
+python examples/object_factory.py
+bac-freedom validate examples/object_factory.json
+bac-freedom serve examples/object_factory.json --duration 5
+```
+
+全メソッドと標準クラスを直接指定する方法は [オブジェクトの登録](docs/configuration.md#オブジェクトの登録) を参照してください。
+
 ## Python の依存性注入で使う
 
 `BacnetService` をアプリケーションの組立て箇所で1つ作り、利用側のコンストラクタには `BacnetServiceProtocol` として渡せます。サービスの生成時には通信を開始せず、所有者が `async with service` で起動・終了します。各利用側は同じサービスを共有して、デバイスの作成・検索・探索を行います。
@@ -291,7 +330,7 @@ value = await client.read("2000:1 analogValue 1 presentValue")
 
 Device instance だけを変えても、通常の ReadProperty 要求に「宛先デバイスの instance」が含まれるわけではありません。そのため本ツールは、経路情報を持つ独立した BACnet アドレスを各デバイスに割り当てます。仮想 MAC は物理 NIC の MAC アドレスとは別物で、OS 側に IP エイリアスや VLAN を作る必要はありません。
 
-複数のデバイスに同じ名前・番号のポイントを置くときは、デバイスごとに別のインスタンスを作成してください。BAC0 の `ObjectFactory` は名前と番号をクラス単位で管理するため、同じ名前・番号を使う場合は上記のようにオブジェクトを直接生成して各デバイスへ登録できます。
+`bacfreedom.ObjectFactory` はデバイスの Application を参照します。BAC0 の `ObjectFactory` の共有辞書にポイントを追加したり、辞書を初期化したりしません。既存の BAC0 の処理と併用できます。
 
 本ツールはローカル試験向けです。BACnet/SC、IPv6、複数プロセス間の自動集約、BACnet 適合認証を提供するものではありません。BAC0 のすべての周辺機能を共有モードで保証するものでもありません。対応 API と設定の詳細は [docs/configuration.md](docs/configuration.md)、構成と終了処理は [docs/architecture.md](docs/architecture.md) を参照してください。
 

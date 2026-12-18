@@ -34,6 +34,19 @@ def test_validate_does_not_open_sockets(configuration, tmp_path, monkeypatch, ca
     assert [device["mac"] for device in result["config"]["devices"]] == ["0x01", "0x02", "0x01"]
 
 
+def test_factory_example_resolves_fixed_and_automatic_instances_before_startup():
+    config = load_config(ROOT / "examples/object_factory.json")
+    objects = config["devices"][0]["objects"]
+    assert [(obj["name"], obj["instance"], obj["writable"]) for obj in objects] == [
+        ("Room", 2, False),
+        ("Outdoor", 1, False),
+        ("Setpoint", 1, True),
+        ("Start", 1, True),
+        ("Mode", 1, True),
+    ]
+    assert validate_config(config) == config
+
+
 @pytest.mark.parametrize(
     ("path", "value"),
     [

@@ -32,7 +32,6 @@ from bacpypes3.pdu import (
 from bacpypes3.primitivedata import Null, ObjectIdentifier
 
 from .identity import DeviceIdentity
-from .objects import analog_value, binary_value
 
 if TYPE_CHECKING:
     from .lab import Lab
@@ -82,6 +81,8 @@ class VirtualDevice(Lite):
     """One device, one object namespace, one transaction stack, no UDP socket."""
 
     def __init__(self, lab: Lab, app: _ManagedApplication, identity: DeviceIdentity):
+        from .factory import ObjectFactory
+
         # Do not call Lite/Base.__init__: they bind a new IPv4 socket and register
         # process-wide background jobs. Keep all ownership within this instance.
         self._lab = lab
@@ -98,6 +99,7 @@ class VirtualDevice(Lite):
             bdt=[],
         )
         self.local_objects = LocalObjects(self)
+        self.objects = ObjectFactory(self)
         self.timehandler = TimeHandler("UTC")
         self.response = None
         self.discoveredDevices = {}
@@ -171,14 +173,16 @@ class VirtualDevice(Lite):
     def add_analog_value(
         self, name, instance, value, *, units="noUnits", writable=True
     ) -> AnalogValueObject:
-        obj = analog_value(name, instance, value, units=units, writable=writable)
-        return self.add_object(obj, writable=writable)
+        return self.objects.analog_value(
+            name, value, instance=instance, units=units, writable=writable
+        )
 
     def add_binary_value(self, name, instance, value, *, writable=True) -> BinaryValueObject:
-        obj = binary_value(name, instance, value, writable=writable)
-        return self.add_object(obj, writable=writable)
+        return self.objects.binary_value(name, value, instance=instance, writable=writable)
 
     def __getitem__(self, key):
+        if isinstance(key, tuple):
+            key = ObjectIdentifier(key)
         return self.local_objects[key]
 
     def _destination(self, address):

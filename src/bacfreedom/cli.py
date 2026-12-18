@@ -12,9 +12,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from bacpypes3.basetypes import EngineeringUnits
-
 from .identity import allocate_device_id, parse_mac, validate_device_id, validate_network
+from .objects import resolve_objects
 
 
 class ConfigurationError(ValueError):
@@ -29,8 +28,6 @@ _LAB_DEFAULTS = {
     "router_device_id": 4194302,
 }
 _DEVICE_FIELDS = {"device_id", "mac", "name", "key", "network", "objects"}
-_OBJECT_FIELDS = {"type", "name", "instance", "value", "units", "writable"}
-_REAL_MAX = 3.4028234663852886e38
 
 
 def _mapping(value: Any, location: str, allowed: set[str]) -> dict[str, Any]:
@@ -168,57 +165,14 @@ def validate_config(raw: Any) -> dict[str, Any]:
         objects_raw = device.get("objects", [])
         if not isinstance(objects_raw, list):
             raise ConfigurationError(f"{location}.objects: an array is required")
-        object_ids: set[tuple[str, int]] = set()
-        object_names = {device["name"], "NetworkPort-1"}
-        objects = []
-        for object_index, raw_object in enumerate(objects_raw):
-            obj_location = f"{location}.objects[{object_index}]"
-            obj = dict(_mapping(raw_object, obj_location, _OBJECT_FIELDS))
-            _required(obj, {"type", "name", "instance", "value"}, obj_location)
-            if obj["type"] not in ("analog-value", "binary-value"):
-                raise ConfigurationError(f"{obj_location}.type: use analog-value or binary-value")
-            obj["name"] = _text(obj["name"], f"{obj_location}.name")
-            obj["instance"] = _integer(obj["instance"], f"{obj_location}.instance", 0, 4194302)
-            oid = (obj["type"], obj["instance"])
-            if oid in object_ids:
-                raise ConfigurationError(f"{obj_location}: duplicate object type/instance")
-            if obj["name"] in object_names:
-                raise ConfigurationError(f"{obj_location}.name: duplicate or reserved object name")
-            object_ids.add(oid)
-            object_names.add(obj["name"])
-            obj.setdefault("writable", True)
-            if type(obj["writable"]) is not bool:
-                raise ConfigurationError(f"{obj_location}.writable: a JSON boolean is required")
-            if obj["type"] == "analog-value":
-                value = obj["value"]
-                if type(value) not in (int, float):
-                    raise ConfigurationError(f"{obj_location}.value: a finite number is required")
-                try:
-                    value = float(value)
-                except (ValueError, OverflowError) as exc:
-                    raise ConfigurationError(
-                        f"{obj_location}.value: outside BACnet Real range"
-                    ) from exc
-                if not math.isfinite(value) or abs(value) > _REAL_MAX:
-                    raise ConfigurationError(f"{obj_location}.value: outside BACnet Real range")
-                obj["value"] = value
-                units = obj.setdefault("units", "noUnits")
-                _text(units, f"{obj_location}.units")
-                try:
-                    EngineeringUnits(units)
-                except ValueError as exc:
-                    raise ConfigurationError(
-                        f"{obj_location}.units: unknown BACnet units {units!r}"
-                    ) from exc
-            else:
-                if "units" in obj:
-                    raise ConfigurationError(
-                        f"{obj_location}.units: binary values do not have units"
-                    )
-                if type(obj["value"]) is not bool:
-                    raise ConfigurationError(f"{obj_location}.value: a JSON boolean is required")
-            objects.append(obj)
-        device["objects"] = objects
+        try:
+            device["objects"] = resolve_objects(
+                objects_raw,
+                names={device["name"], "NetworkPort-1"},
+                location=f"{location}.objects",
+            )
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from exc
     return {"lab": lab, "devices": devices}
 
 
@@ -255,17 +209,7 @@ async def serve(config: dict[str, Any], duration: float | None = None) -> None:
             inventory = []
             for cfg in config["devices"]:
                 device = lab.device(**{k: v for k, v in cfg.items() if k != "objects"})
-                for obj in cfg["objects"]:
-                    kwargs = {"writable": obj["writable"]}
-                    if obj["type"] == "analog-value":
-                        kwargs["units"] = obj["units"]
-                        device.add_analog_value(
-                            obj["name"], obj["instance"], obj["value"], **kwargs
-                        )
-                    else:
-                        device.add_binary_value(
-                            obj["name"], obj["instance"], obj["value"], **kwargs
-                        )
+                device.objects.create_many(cfg["objects"])
                 inventory.append(
                     {
                         "device_id": device.identity.device_id,

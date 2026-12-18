@@ -76,18 +76,20 @@ MAC はバイト列として識別します。整数 `1` と `"0x01"` は同じ�
 
 ### objects
 
-CLI では `analog-value` と `binary-value` を扱います。その他のローカルオブジェクトは Python API の `add_object()` で追加してください。
+CLI と Python の `device.objects.create_many()` には同じ定義を渡せます。[設定例](../examples/object_factory.json) では、先頭の室温と後続の外気温を同じ種類にして、外気温だけに固定番号を指定しています。
 
 | フィールド | 必須／既定値 | 意味 |
 |---|---|---|
-| `type` | 必須 | `analog-value` または `binary-value` |
+| `type` | 必須 | [対応する10種類](#オブジェクトの登録) の JSON 名 |
 | `name` | 必須 | ポイント名。同一デバイス内で重複不可 |
-| `instance` | 必須 | 0〜4194302。同一デバイス内で同じ type と instance の組を重複させない |
-| `value` | 必須 | analog は有限な数値、binary は JSON の `true` / `false` |
-| `units` | analog のみ、`noUnits` | BACnet EngineeringUnits。例: `degreesCelsius`、`percent` |
-| `writable` | `true` | BACnet 経由の書込みを許可するか |
+| `instance` | 自動 | 省略・`null` は自動採番。明示指定は 0〜4194302 の整数 |
+| `value` | 必須 | アナログは BACnet Real の範囲の有限な数値、バイナリは真偽値、多状態は 1 から状態数までの整数、文字列は文字列 |
+| `units` | アナログのみ、`noUnits` | BACnet EngineeringUnits の名前。例として `degreesCelsius`、`percent` |
+| `states` | 多状態のみ必須 | 状態名の配列または状態数（1〜65535）。配列の先頭が値 1 |
+| `description` | ポイント名 | オブジェクトの説明文 |
+| `writable` | 入力は `false`、他は `true` | `false` で通信経由の書き込みを拒否。ローカルの値は更新可能 |
 
-`writable=true` は優先度付きのコマンド可能な値です。`writable=false` ではネットワーク経由の書込みを拒否します。Python からのローカル値更新は可能です。`NetworkPort-1` とデバイス自身の名前は予約済みです。analog 値は BACnet Real の範囲内で指定してください。
+同じデバイス内では種類と番号の組が一意です。自動採番では、登録済みの番号と定義全体の固定番号を確保し、定義順に種類ごとに 1 から最小の空き番号を選びます。別のデバイスでは同じ名前・番号を使えます。`NetworkPort-1` とデバイス自身の名前は予約済みです。`bac-freedom validate` で起動前に採番結果を確認できます。
 
 ## Python API
 
@@ -131,6 +133,7 @@ Python API では `mac` も省略できます。その場合は、決定した I
 | `device.address` | `2000:1` 形式の BACnet アドレス |
 | `device.app` | このデバイスの BACpypes3 Application |
 | `device.this_application.app` | BAC0 の既存コード向けの参照 |
+| `device.objects` | このデバイスに登録するための `bacfreedom.ObjectFactory` |
 | `device.add_analog_value(name, instance, value, units=..., writable=...)` | 独立したアナログポイントを追加 |
 | `device.add_binary_value(name, instance, value, writable=...)` | 独立したバイナリポイントを追加 |
 | `device.add_object(obj, *, writable=True)` | BAC0・BACpypes3 のローカルオブジェクトを登録し、同じインスタンスを返す |
@@ -141,9 +144,43 @@ Python API では `mac` も省略できます。その場合は、決定した I
 
 ### オブジェクトの登録
 
+`points = device.objects` として使います。`Lab.device()`、`BacnetService.create_device()`、`BAC0.start(shared=lab)` で作ったデバイスで共通です。各メソッドは登録済みの標準オブジェクトを返します。
+
+| Python の呼び出し例 | JSON の `type` | 標準クラス（既定） |
+|---|---|---|
+| `points.analog_input("Room", 21.5, units="degreesCelsius")` | `analog-input` | `AnalogInputObject` |
+| `points.analog_output("Valve", 50, units="percent")` | `analog-output` | `AnalogOutputObject` |
+| `points.analog_value("Target", 23.0)` | `analog-value` | `AnalogValueObjectCmd` |
+| `points.binary_input("Alarm", False)` | `binary-input` | `BinaryInputObject` |
+| `points.binary_output("Start", False)` | `binary-output` | `BinaryOutputObject` |
+| `points.binary_value("Enabled", True)` | `binary-value` | `BinaryValueObjectCmd` |
+| `points.multistate_input("Speed", 1, states=3)` | `multi-state-input` | `MultiStateInputObject` |
+| `points.multistate_output("Select", 2, states=["Off", "On"])` | `multi-state-output` | `MultiStateOutputObject` |
+| `points.multistate_value("Mode", 1, states=["Off", "Cool", "Heat"])` | `multi-state-value` | `MultiStateValueObject` |
+| `points.character_string("Label", "設備A")` | `characterstring-value` | BAC0 の `CharacterStringValueObject` |
+
+第 2 引数は初期値です。省略するとアナログは `0.0`、バイナリは `False`、多状態は `1`、文字列は空文字になります。固定番号は `instance=10`、書き込み可否は `writable=False` のように指定します。Python の個別作成では `covIncrement=0.25` などの標準プロパティもキーワードで指定できます。
+
+`points["Room"]`、`points["analog-input", 1]`、`points["analogInput", 1]` で登録したインスタンスを参照できます。番号・名前は Application の現在の登録内容を使います。`for obj in points` では Device と Network Port も含めて列挙します。
+
+`points.create_many(definitions)` は [objects](#objects) の定義をまとめて検証し、登録したオブジェクトを入力順のタプルで返します。登録中に失敗した場合は、その呼び出しで追加した分だけを取り消します。定義そのものは変更しないため、同じリストを複数台に適用できます。
+
+その他の標準クラスも、`create()` にクラスとコンストラクタ引数を渡して登録できます。作成済みのインスタンスには `add()` を使います。
+
+```python
+from BAC0.core.devices.local.object import DateValueObject
+from bacpypes3.primitivedata import Date
+
+today = points.create(DateValueObject, "Today", presentValue=Date.now(), writable=False)
+other = DateValueObject(
+    objectIdentifier=("dateValue", 10), objectName="Other", presentValue=Date.now()
+)
+assert points.add(other) is other
+```
+
 `device.add_object(obj)` はオブジェクトのクラス、プロパティ、`write_property()` を差し替えません。既定の書き込み動作は渡したオブジェクトに従います。`device.add_object(obj, writable=False)` とすると、このデバイスに登録している間だけ BACnet 経由の書き込みを拒否します。Python からの直接操作には元のクラスの動作が適用されます。
 
-ポイント作成用のメソッドと JSON 設定は、次の BACpypes3 標準型を使います。
+アナログ値とバイナリ値は、書き込み可否によって使用する標準型が変わります。出力は BACpypes3 の標準の優先度制御を使います。`writable=True` は他の種類に優先度制御を追加する指定ではありません。
 
 | 対象 | `writable=True` | `writable=False` |
 |---|---|---|

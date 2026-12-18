@@ -22,8 +22,8 @@ class EquipmentSetup:
         # IDs and MACs are assigned within the shared service's Lab.
         a = self._bacnet.create_device(name="AHU-A", key="ahu/a")
         b = self._bacnet.create_device(name="AHU-B", key="ahu/b", network=2001)
-        a.add_analog_value("Temperature", 1, 21.5, units="degreesCelsius")
-        b.add_analog_value("Temperature", 1, 28.0, units="degreesCelsius")
+        a.objects.analog_value("Temperature", 21.5, units="degreesCelsius")
+        b.objects.analog_value("Temperature", 28.0, units="degreesCelsius")
         return a, b
 
 
