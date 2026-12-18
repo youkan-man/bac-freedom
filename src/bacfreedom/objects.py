@@ -1,28 +1,17 @@
-"""Per-device point factories without BAC0's process-wide ObjectFactory registry."""
+"""Convenience constructors for unmodified BACpypes3 local objects.
+
+Remote write permissions belong to the application registering the object.
+"""
 
 from __future__ import annotations
 
 import math
 
 from bacpypes3.basetypes import BinaryPV, EngineeringUnits
-from bacpypes3.errors import PropertyError
 from bacpypes3.local.analog import AnalogValueObject, AnalogValueObjectCmd
 from bacpypes3.local.binary import BinaryValueObject, BinaryValueObjectCmd
 
 from .identity import validate_device_id
-
-
-class _ReadOnly:
-    async def write_property(self, attr, value, index=None, priority=None):
-        raise PropertyError("writeAccessDenied")
-
-
-class ReadOnlyAnalogValue(_ReadOnly, AnalogValueObject):
-    """A sensor value changed by local test code, never by remote WriteProperty."""
-
-
-class ReadOnlyBinaryValue(_ReadOnly, BinaryValueObject):
-    """A binary sensor changed by local test code."""
 
 
 def _point(name: str, instance: int, writable: bool) -> None:
@@ -33,14 +22,14 @@ def _point(name: str, instance: int, writable: bool) -> None:
         raise ValueError("writable must be a boolean")
 
 
-def analog_value(name, instance, value, *, units="noUnits", writable=True):
+def analog_value(name, instance, value, *, units="noUnits", writable=True) -> AnalogValueObject:
     _point(name, instance, writable)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("analog value must be a finite number")
     if not math.isfinite(value) or abs(value) > 3.4028234663852886e38:
         raise ValueError("analog value must fit a finite BACnet Real")
     unit = EngineeringUnits(units)
-    cls = AnalogValueObjectCmd if writable else ReadOnlyAnalogValue
+    cls = AnalogValueObjectCmd if writable else AnalogValueObject
     return cls(
         objectIdentifier=("analog-value", instance),
         objectName=name,
@@ -54,11 +43,11 @@ def analog_value(name, instance, value, *, units="noUnits", writable=True):
     )
 
 
-def binary_value(name, instance, value, *, writable=True):
+def binary_value(name, instance, value, *, writable=True) -> BinaryValueObject:
     _point(name, instance, writable)
     if not isinstance(value, bool):
         raise ValueError("binary value must be a boolean")
-    cls = BinaryValueObjectCmd if writable else ReadOnlyBinaryValue
+    cls = BinaryValueObjectCmd if writable else BinaryValueObject
     return cls(
         objectIdentifier=("binary-value", instance),
         objectName=name,

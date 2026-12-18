@@ -183,6 +183,51 @@ asyncio.run(main())
 
 仮想 MAC は1・3・6バイトに対応します。Python API で `mac` を省略すると、割り当てられた Device ID の `device_id + 1` を3バイトで表したアドレスを使います。例えば `device_id=1001` の自動 MAC は `0x0003ea` です。同じ ID からは同じ MAC が得られます。
 
+## BAC0・BACpypes3 のオブジェクトを登録する
+
+`device.add_object(obj)` にローカルオブジェクトを渡すと、登録したインスタンスをそのまま使えます。名前で取得しても、BACnet 経由で読み書きしても、同じオブジェクトが対象になります。
+
+```python
+import asyncio
+
+from BAC0.core.devices.local.object import CharacterStringValueObject
+from bacpypes3.local.multistate import MultiStateValueObject
+from bacfreedom import Lab
+
+
+async def main():
+    async with Lab() as lab:
+        device = lab.device(name="AHU-A")
+        label = CharacterStringValueObject(
+            objectIdentifier=("characterstringValue", 1),
+            objectName="Label",
+            presentValue="Normal",
+            statusFlags=[0, 0, 0, 0],
+        )
+        mode = MultiStateValueObject(
+            objectIdentifier=("multiStateValue", 1),
+            objectName="Mode",
+            numberOfStates=3,
+            presentValue=1,
+            statusFlags=[0, 0, 0, 0],
+        )
+        device.add_object(label)
+        device.add_object(mode, writable=False)
+        assert device["Mode"] is mode
+
+        mode.presentValue = 2
+        client = lab.device()
+        value = await client.app.read_property(
+            device.address, mode.objectIdentifier, "present-value"
+        )
+        print(value)  # 2
+
+
+asyncio.run(main())
+```
+
+`add_analog_value()` と `add_binary_value()` も BACpypes3 標準のローカルオブジェクトを返します。`writable=False` のときは、登録先の Application が通信経由の書き込みを拒否します。型と書き込みの扱いは [オブジェクトの登録](docs/configuration.md#オブジェクトの登録) を参照してください。
+
 ## Device ID の自動割当て
 
 `lab.device()` の `device_id`、共有モードの `BAC0.start()` の `deviceId` は省略できます。`None` を指定した場合も自動割当てになります。
@@ -246,7 +291,7 @@ value = await client.read("2000:1 analogValue 1 presentValue")
 
 Device instance だけを変えても、通常の ReadProperty 要求に「宛先デバイスの instance」が含まれるわけではありません。そのため本ツールは、経路情報を持つ独立した BACnet アドレスを各デバイスに割り当てます。仮想 MAC は物理 NIC の MAC アドレスとは別物で、OS 側に IP エイリアスや VLAN を作る必要はありません。
 
-Python API の `add_object()` には BACpypes3 のローカルオブジェクトを追加できます。手軽なポイント作成には `add_analog_value()` と `add_binary_value()` を使ってください。BAC0 の既存 `ObjectFactory` は生成オブジェクトのレジストリをクラスで共有するため、複数デバイスの独立したポイント作成には本ツールのヘルパーを推奨します。
+複数のデバイスに同じ名前・番号のポイントを置くときは、デバイスごとに別のインスタンスを作成してください。BAC0 の `ObjectFactory` は名前と番号をクラス単位で管理するため、同じ名前・番号を使う場合は上記のようにオブジェクトを直接生成して各デバイスへ登録できます。
 
 本ツールはローカル試験向けです。BACnet/SC、IPv6、複数プロセス間の自動集約、BACnet 適合認証を提供するものではありません。BAC0 のすべての周辺機能を共有モードで保証するものでもありません。対応 API と設定の詳細は [docs/configuration.md](docs/configuration.md)、構成と終了処理は [docs/architecture.md](docs/architecture.md) を参照してください。
 

@@ -11,15 +11,16 @@ import inspect
 import shlex
 import weakref
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 from BAC0.core.functions.TimeSync import TimeHandler
 from BAC0.core.io.IOExceptions import ApplicationNotStarted
 from BAC0.scripts.Base import LocalObjects
 from BAC0.scripts.Lite import Lite
 from bacpypes3.basetypes import PropertyIdentifier
-from bacpypes3.local.device import DeviceObject
-from bacpypes3.local.networkport import NetworkPortObject
+from bacpypes3.local.analog import AnalogValueObject
+from bacpypes3.local.binary import BinaryValueObject
+from bacpypes3.object import DeviceObject, NetworkPortObject, Object
 from bacpypes3.pdu import (
     Address,
     GlobalBroadcast,
@@ -34,9 +35,10 @@ from .identity import DeviceIdentity
 from .objects import analog_value, binary_value
 
 if TYPE_CHECKING:
-    from bacpypes3.app import Application
-
     from .lab import Lab
+    from .transport import _ManagedApplication
+
+_ObjectT = TypeVar("_ObjectT", bound=Object)
 
 
 def build_write_request(args: str):
@@ -79,7 +81,7 @@ def build_write_request(args: str):
 class VirtualDevice(Lite):
     """One device, one object namespace, one transaction stack, no UDP socket."""
 
-    def __init__(self, lab: Lab, app: Application, identity: DeviceIdentity):
+    def __init__(self, lab: Lab, app: _ManagedApplication, identity: DeviceIdentity):
         # Do not call Lite/Base.__init__: they bind a new IPv4 socket and register
         # process-wide background jobs. Keep all ownership within this instance.
         self._lab = lab
@@ -150,8 +152,12 @@ class VirtualDevice(Lite):
         task.add_done_callback(done)
         return task
 
-    def add_object(self, obj):
-        """Attach one newly constructed BACpypes object only to this device."""
+    def add_object(self, obj: _ObjectT, *, writable: bool = True) -> _ObjectT:
+        """Register and return the supplied BAC0/BACpypes3 object unchanged.
+
+        By default the object's own write behavior applies. Pass writable=False
+        to deny remote writes while retaining the native local API.
+        """
         self._ensure_open()
         if isinstance(obj, (DeviceObject, NetworkPortObject)):
             raise ValueError("device and network-port objects are owned by the lab")
@@ -159,14 +165,18 @@ class VirtualDevice(Lite):
             raise ValueError(
                 "object already belongs to an application; construct a separate object"
             )
-        self.app.add_object(obj)
+        self.app.add_object(obj, writable=writable)
         return obj
 
-    def add_analog_value(self, name, instance, value, *, units="noUnits", writable=True):
-        return self.add_object(analog_value(name, instance, value, units=units, writable=writable))
+    def add_analog_value(
+        self, name, instance, value, *, units="noUnits", writable=True
+    ) -> AnalogValueObject:
+        obj = analog_value(name, instance, value, units=units, writable=writable)
+        return self.add_object(obj, writable=writable)
 
-    def add_binary_value(self, name, instance, value, *, writable=True):
-        return self.add_object(binary_value(name, instance, value, writable=writable))
+    def add_binary_value(self, name, instance, value, *, writable=True) -> BinaryValueObject:
+        obj = binary_value(name, instance, value, writable=writable)
+        return self.add_object(obj, writable=writable)
 
     def __getitem__(self, key):
         return self.local_objects[key]

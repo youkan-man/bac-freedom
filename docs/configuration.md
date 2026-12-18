@@ -133,11 +133,24 @@ Python API では `mac` も省略できます。その場合は、決定した I
 | `device.this_application.app` | BAC0 の既存コード向けの参照 |
 | `device.add_analog_value(name, instance, value, units=..., writable=...)` | 独立したアナログポイントを追加 |
 | `device.add_binary_value(name, instance, value, writable=...)` | 独立したバイナリポイントを追加 |
-| `device.add_object(obj)` | BACpypes3 のローカルオブジェクトを追加 |
+| `device.add_object(obj, *, writable=True)` | BAC0・BACpypes3 のローカルオブジェクトを登録し、同じインスタンスを返す |
 | `device["Temperature"]` | 名前によるローカルオブジェクトの参照 |
 | `await device.read("2000:2 analogValue 1 presentValue")` | BAC0 形式の読出し |
 | `await device._write("2000:2 analogValue 1 presentValue 24 - 8")` | 完了待ちする BAC0 形式の書込み |
 | `await device.aclose()` | このデバイスだけを終了 |
+
+### オブジェクトの登録
+
+`device.add_object(obj)` はオブジェクトのクラス、プロパティ、`write_property()` を差し替えません。既定の書き込み動作は渡したオブジェクトに従います。`device.add_object(obj, writable=False)` とすると、このデバイスに登録している間だけ BACnet 経由の書き込みを拒否します。Python からの直接操作には元のクラスの動作が適用されます。
+
+ポイント作成用のメソッドと JSON 設定は、次の BACpypes3 標準型を使います。
+
+| 対象 | `writable=True` | `writable=False` |
+|---|---|---|
+| `add_analog_value()` / `analog-value` | `bacpypes3.local.analog.AnalogValueObjectCmd` | `bacpypes3.local.analog.AnalogValueObject` |
+| `add_binary_value()` / `binary-value` | `bacpypes3.local.binary.BinaryValueObjectCmd` | `bacpypes3.local.binary.BinaryValueObject` |
+
+ルーターと各デバイスには `bacpypes3.local.device.DeviceObject` と `bacpypes3.local.networkport.NetworkPortObject` を使用します。これらの識別情報や経路を変更する要求と、読取専用ポイントへの書き込みは Application が `writeAccessDenied` で拒否します。`WritePropertyMultiple` に禁止対象が含まれる場合は、値を変更する前に最初の禁止対象を `firstFailedWriteAttempt` で返します。許可した要求の型変換、優先度制御、値の更新は BACpypes3 が処理します。
 
 ### BAC0 起動関数へのパッチ
 

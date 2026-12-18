@@ -1,7 +1,7 @@
 """One exclusive BACnet/IP endpoint routing to independent virtual devices.
 
-The BACnet NPDU/BVLL and application services are provided by BACpypes3.
-Only transport ownership and teardown are supplied here.  This module targets
+BACpypes3 provides the objects and services. The application manages transport
+ownership, remote write permissions and teardown. This module targets
 BACpypes3 0.1.1; it does not modify process-wide BACpypes settings.
 """
 
@@ -15,15 +15,24 @@ import uuid
 from functools import partial
 from typing import Any
 
-from bacpypes3.apdu import ConfirmedRequestPDU, UnconfirmedRequestPDU
+from bacpypes3.apdu import (
+    ConfirmedRequestPDU,
+    UnconfirmedRequestPDU,
+    WritePropertyMultipleError,
+    WritePropertyMultipleRequest,
+    WritePropertyRequest,
+)
 from bacpypes3.app import Application
+from bacpypes3.basetypes import ErrorType, ObjectPropertyReference, PropertyIdentifier
 from bacpypes3.comm import ApplicationServiceElement, Server, bind
-from bacpypes3.errors import ExecutionError
+from bacpypes3.errors import PropertyError
 from bacpypes3.ipv4.bvll import BVLLCodec
 from bacpypes3.ipv4.service import BIPNormal, UDPMultiplexer
 from bacpypes3.local.device import DeviceObject
 from bacpypes3.local.networkport import NetworkPortObject
+from bacpypes3.object import Object
 from bacpypes3.pdu import PDU, Address, IPv4Address, LocalBroadcast, LocalStation, RemoteStation
+from bacpypes3.primitivedata import ObjectIdentifier, ObjectType
 from bacpypes3.service.device import WHO_HAS_TIMEOUT, WHO_IS_TIMEOUT
 from bacpypes3.vlan import VirtualNetwork
 
@@ -42,35 +51,19 @@ def _cancel_handle(owner: Any, name: str) -> None:
         handle.cancel()
 
 
-class _DeviceObject(DeviceObject):
-    """Keep the registry identity fixed while a device is serving requests."""
-
-    async def write_property(self, attr: Any, value: Any, index=None, priority=None) -> None:
-        name = self._property_identifier_class(attr).attr
-        if name in {"objectIdentifier", "objectName"}:
-            raise ExecutionError(errorClass="property", errorCode="writeAccessDenied")
-        await super().write_property(attr, value, index, priority)
-
-
-class _NetworkPortObject(NetworkPortObject):
-    async def write_property(self, attr: Any, value: Any, index=None, priority=None) -> None:
-        name = self._property_identifier_class(attr).attr
-        if name in {
-            "objectIdentifier",
-            "objectName",
-            "networkType",
-            "protocolLevel",
-            "networkNumber",
-            "networkNumberQuality",
-            "networkInterfaceName",
-            "macAddress",
-            "ipAddress",
-            "ipSubnetMask",
-            "bacnetIPUDPPort",
-            "bacnetIPMode",
-        }:
-            raise ExecutionError(errorClass="property", errorCode="writeAccessDenied")
-        await super().write_property(attr, value, index, priority)
+_DEVICE_IDENTITY = frozenset({PropertyIdentifier.objectIdentifier, PropertyIdentifier.objectName})
+_PORT_IDENTITY = _DEVICE_IDENTITY | {
+    PropertyIdentifier.networkType,
+    PropertyIdentifier.protocolLevel,
+    PropertyIdentifier.networkNumber,
+    PropertyIdentifier.networkNumberQuality,
+    PropertyIdentifier.networkInterfaceName,
+    PropertyIdentifier.macAddress,
+    PropertyIdentifier.ipAddress,
+    PropertyIdentifier.ipSubnetMask,
+    PropertyIdentifier.bacnetIPUDPPort,
+    PropertyIdentifier.bacnetIPMode,
+}
 
 
 class _ManagedApplication(Application):
@@ -79,7 +72,53 @@ class _ManagedApplication(Application):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._owned_tasks: set[asyncio.Task] = set()
+        self._read_only: set[Object] = set()
         self._closed = False
+
+    def add_object(self, obj: Object, *, writable: bool = True) -> None:
+        if not isinstance(writable, bool):
+            raise ValueError("writable must be a boolean")
+        super().add_object(obj)
+        if not writable:
+            self._read_only.add(obj)
+
+    def delete_object(self, obj: Object) -> None:
+        super().delete_object(obj)
+        self._read_only.discard(obj)
+
+    def _write_denied(self, oid: ObjectIdentifier, prop: PropertyIdentifier) -> bool:
+        obj = self.get_object_id(oid)
+        if obj is None:
+            return False  # BACpypes3 handles unknown objects.
+        if obj is self.device_object:
+            return prop in _DEVICE_IDENTITY
+        if isinstance(obj, NetworkPortObject):
+            return prop in _PORT_IDENTITY
+        return obj in self._read_only
+
+    async def do_WritePropertyRequest(self, apdu: WritePropertyRequest) -> None:
+        if self._write_denied(apdu.objectIdentifier, apdu.propertyIdentifier):
+            raise PropertyError("writeAccessDenied")
+        await super().do_WritePropertyRequest(apdu)
+
+    async def do_WritePropertyMultipleRequest(self, apdu: WritePropertyMultipleRequest) -> None:
+        # Check permissions before handing the entire request to BACpypes3.
+        # Never replace an object's write_property or emulate priority arrays.
+        for spec in apdu.listOfWriteAccessSpecifications:
+            oid = spec.objectIdentifier
+            if oid == (ObjectType.device, 4194303):
+                oid = self.device_object.objectIdentifier
+            for prop in spec.listOfProperties:
+                if self._write_denied(oid, prop.propertyIdentifier):
+                    raise WritePropertyMultipleError(
+                        errorType=ErrorType(errorClass="property", errorCode="writeAccessDenied"),
+                        firstFailedWriteAttempt=ObjectPropertyReference(
+                            objectIdentifier=oid,
+                            propertyIdentifier=prop.propertyIdentifier,
+                            propertyArrayIndex=prop.propertyArrayIndex,
+                        ),
+                    )
+        await super().do_WritePropertyMultipleRequest(apdu)
 
     def _local_destination(self, address: Any) -> Any:
         if self._closed:
@@ -386,7 +425,7 @@ class _OwnedVirtualNetwork(VirtualNetwork):
 
 
 def _virtual_port(network: int, mac: bytes, interface: str, instance: int) -> NetworkPortObject:
-    return _NetworkPortObject(
+    return NetworkPortObject(
         objectIdentifier=("network-port", instance),
         objectName=f"NetworkPort-{instance}",
         networkType="virtual",
@@ -468,14 +507,14 @@ class SharedTransport:
                 await self._link.server.start()
                 self.app = _ManagedApplication.from_object_list(
                     [
-                        _DeviceObject(
+                        DeviceObject(
                             objectIdentifier=("device", self.router_device_id),
                             objectName="BacFreedom Router",
                             description="Shared BACnet/IP endpoint for virtual test devices",
                         )
                     ]
                 )
-                port = _NetworkPortObject(
+                port = NetworkPortObject(
                     self.address,
                     objectIdentifier=("network-port", 1),
                     objectName="NetworkPort-1",
@@ -542,7 +581,7 @@ class SharedTransport:
             raise ValueError(f"device instance {device_id} is already registered")
         if any(identity[:2] == (network, mac) for identity in self._children.values()):
             raise ValueError(f"BACnet address {network}:0x{mac.hex()} is already registered")
-        device = _DeviceObject(
+        device = DeviceObject(
             objectIdentifier=("device", device_id),
             objectName=name,
             vendorIdentifier=vendor_id,
