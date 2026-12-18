@@ -18,21 +18,20 @@ async def main() -> None:
     async with BacnetService() as service:
         a = service.create_device(name="AHU-A")
         b = service.create_device(name="AHU-B")
+        rooms = {}
         for device in (a, b):
             device.objects.create_many(points)
+            rooms[device] = device.objects["Room"]
             add_diagnostics(device.objects, device.localObjName)
-        b.objects["Room"].presentValue = 28.0
+        b.set_value(rooms[b], 28.0)
 
         # Outdoor reserves analog-input 1, so Room is assigned 2 on both devices.
         client = service.create_device(name="Reader")
-        for device in (a, b):
-            room = device.objects["analog-input", 2]
-            assert room is device.objects["Room"]
-            value = await client.app.read_property(
-                device.address, room.objectIdentifier, "present-value"
-            )
+        for device, room in rooms.items():
+            assert room is device.objects["analog-input", 2]
+            value = await client.read_value(room)
             print(device.localObjName, device.address, room.objectIdentifier, float(value))
-            assert value == (21.5 if device is a else 28.0)
+            assert value == device.get_value(room) == (21.5 if device is a else 28.0)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import inspect
 import shlex
 import weakref
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from BAC0.core.functions.TimeSync import TimeHandler
 from BAC0.core.io.IOExceptions import ApplicationNotStarted
@@ -38,6 +38,14 @@ if TYPE_CHECKING:
     from .transport import _ManagedApplication
 
 _ObjectT = TypeVar("_ObjectT", bound=Object)
+_LocalPoint = Object | str | tuple[str | int, int]
+
+
+def _require_present_value(point: Object) -> None:
+    if not isinstance(point, Object):
+        raise TypeError("pass a registered BAC0 or BACpypes3 object")
+    if point.get_property_type(PropertyIdentifier.presentValue) is None:
+        raise ValueError(f"{point.objectIdentifier} has no presentValue")
 
 
 def build_write_request(args: str):
@@ -184,6 +192,71 @@ class VirtualDevice(Lite):
         if isinstance(key, tuple):
             key = ObjectIdentifier(key)
         return self.local_objects[key]
+
+    def _local_point(self, point: _LocalPoint) -> Object:
+        self._ensure_open()
+        if isinstance(point, (str, tuple)):
+            point = self.objects[point]
+        _require_present_value(point)
+        if self.app.get_object_id(point.objectIdentifier) is not point:
+            raise ValueError("point is not registered on this device")
+        return point
+
+    def get_value(self, point: _LocalPoint) -> Any:
+        """Read this device's current native presentValue without network traffic."""
+        return self._local_point(point).presentValue
+
+    def set_value(self, point: _LocalPoint, value: Any) -> None:
+        """Update a local point, including simulated inputs, using its native setter."""
+        self._local_point(point).presentValue = value
+
+    def _peer_address(self, point: Object) -> Address:
+        self._ensure_open()
+        _require_present_value(point)
+        app = getattr(point, "_app", None)
+        device = getattr(app, "device_object", None)
+        if device is None or app.get_object_id(point.objectIdentifier) is not point:
+            raise ValueError("point is not registered on a device")
+        # Both device IDs and object IDs can be reused after removal.
+        try:
+            owner = self._lab.get(device.objectIdentifier[1])
+        except KeyError:
+            raise ValueError("point is not registered in this Lab") from None
+        if owner.app is not app:
+            raise ValueError("point is not registered in this Lab")
+        if owner is self:
+            raise ValueError("use get_value or set_value for a local point")
+        owner._ensure_open()
+        return self._destination(owner.address)
+
+    async def read_value(self, point: Object) -> Any:
+        """Read an instance on another device in this Lab via BACnet ReadProperty."""
+        return await self.app.read_property(
+            self._peer_address(point), point.objectIdentifier, PropertyIdentifier.presentValue
+        )
+
+    async def write_value(self, point: Object, value: Any, *, priority: int | None = None) -> None:
+        """Write a peer's presentValue through BACnet, respecting its write permissions."""
+        address = self._peer_address(point)
+        if priority is not None and (
+            isinstance(priority, bool) or not isinstance(priority, int) or not 1 <= priority <= 16
+        ):
+            raise ValueError("priority must be an integer from 1 to 16")
+        if isinstance(value, Null) and (
+            priority is None or getattr(point, "priorityArray", None) is None
+        ):
+            raise ValueError("releasing a command requires a priority and a commandable point")
+        await self.app.write_property(
+            address,
+            point.objectIdentifier,
+            PropertyIdentifier.presentValue,
+            value,
+            priority=priority,
+        )
+
+    async def release_value(self, point: Object, *, priority: int = 16) -> None:
+        """Relinquish a peer's command at just the specified priority."""
+        await self.write_value(point, Null(()), priority=priority)
 
     def _destination(self, address):
         self._ensure_open()

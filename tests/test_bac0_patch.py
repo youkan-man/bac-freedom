@@ -88,7 +88,7 @@ async def test_cov_notification_and_cancel_are_isolated(udp_port):
         first = lab.device(device_id=1001, mac=1, name="Sensor-1")
         second = lab.device(device_id=1002, mac=2, name="Sensor-2")
         subscriber = lab.device(device_id=1003, mac=3, name="Subscriber")
-        first.add_analog_value("Measurement", 1, 20.0, writable=False)
+        measurement = first.add_analog_value("Measurement", 1, 20.0, writable=False)
         second.add_analog_value("Measurement", 1, 30.0, writable=False)
         first_values = asyncio.Queue()
         second_values = asyncio.Queue()
@@ -108,7 +108,7 @@ async def test_cov_notification_and_cancel_are_isolated(udp_port):
         )
         assert await first_values.get() == 20.0
         assert await second_values.get() == 30.0
-        first["Measurement"].presentValue = 21.0
+        first.set_value(measurement, 21.0)
         second["Measurement"].presentValue = 31.0
         assert await first_values.get() == 21.0
         assert await second_values.get() == 31.0

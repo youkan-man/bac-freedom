@@ -35,13 +35,8 @@ class TemperatureReader:
     async def read(self, keys: tuple[str, ...]) -> dict[str, float]:
         if self._client is None:
             self._client = self._bacnet.create_device(name="TemperatureReader", key="reader")
-        devices = [self._bacnet.get_device(key) for key in keys]
-        values = await asyncio.gather(
-            *(
-                self._client.read(f"{device.address} analogValue 1 presentValue", timeout=2)
-                for device in devices
-            )
-        )
+        points = [self._bacnet.get_device(key).objects["Temperature"] for key in keys]
+        values = await asyncio.gather(*(self._client.read_value(point) for point in points))
         return {key: float(value) for key, value in zip(keys, values, strict=True)}
 
 

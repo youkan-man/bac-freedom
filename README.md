@@ -65,9 +65,9 @@ python examples/shared_devices.py
 
 この例は2台に同じ `analogValue:1` を作成し、値を読み、AHU-A だけに書き込み、両方の値を再度読みます。
 
-## ポイントを作成する
+## ポイントを作成して値を読み書きする
 
-各デバイスの `device.objects` で作成すると、そのデバイスへ即時に登録されます。戻り値は BAC0 または BACpypes3 の標準オブジェクトです。
+各デバイスの `device.objects` で作成すると、そのデバイスへ即時に登録されます。戻り値は BAC0 または BACpypes3 の標準オブジェクトです。これを変数に保持しておくと、アドレスやポイント番号を組み立てずに、別の仮想デバイスからも読み書きできます。
 
 ```python
 import asyncio
@@ -78,21 +78,30 @@ from bacfreedom import BacnetService
 async def main():
     async with BacnetService() as service:
         device = service.create_device(name="AHU-A")
+        client = service.create_device(name="Controller")
         points = device.objects
         room = points.analog_input("Room", 21.5, units="degreesCelsius")
-        points.analog_value("Setpoint", 23.0, units="degreesCelsius")
-        points.binary_output("Start")
-        points.multistate_value("Mode", 2, states=["停止", "冷房", "暖房"])
+        target = points.analog_value("Setpoint", 23.0, units="degreesCelsius")
 
-        room.presentValue = 22.0
+        # センサー側でシミュレーション値を更新
+        device.set_value(room, 22.0)
+        assert device.get_value(room) == room.presentValue == 22.0
         assert points["Room"] is points["analog-input", 1] is room
-        print(room.objectIdentifier, room.presentValue)
+
+        # 制御側は同じインスタンスを使い、BACnet 経由で読み書き
+        assert await client.read_value(room) == 22.0
+        await client.write_value(target, 24.0, priority=8)
+        assert device.get_value(target) == 24.0
+        await client.release_value(target, priority=8)
+        assert await client.read_value(target) == 23.0
 
 
 asyncio.run(main())
 ```
 
 `instance` は種類ごとに各デバイスで 1 から自動採番します。番号を固定する場合は `points.analog_input("Outdoor", 12.0, instance=10)` のように指定します。名前や明示した番号が重複した場合はエラーになります。入力は既定で遠隔書き込みを拒否し、Python からは値を更新できます。
+
+手元のデバイスでは `device.get_value("Room")` のように名前でも参照できます。別の仮想デバイスからは、同じ Lab 内で現在登録されているインスタンスを渡します。登録し直した場合は新しいインスタンスを使ってください。[値の読み書きと優先度](docs/configuration.md#値の読み書きと優先度) に詳しい動作をまとめています。
 
 同じポイント定義を複数台に使う場合は、各デバイスの `objects.create_many(定義のリスト)` に渡します。[実行例](examples/object_factory.py) は [同じ JSON](examples/object_factory.json) を 2 台に適用して値を読み分けます。JSON 単体での起動も可能です。
 

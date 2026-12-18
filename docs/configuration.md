@@ -142,6 +142,24 @@ Python API では `mac` も省略できます。その場合は、決定した I
 | `await device._write("2000:2 analogValue 1 presentValue 24 - 8")` | 完了待ちする BAC0 形式の書込み |
 | `await device.aclose()` | このデバイスだけを終了 |
 
+### 値の読み書きと優先度
+
+`point = device.objects.analog_value("Target", 23.0)` の戻り値をそのまま使えます。`client` は同じ Lab に作った別の仮想デバイスです。
+
+| 操作 | 動作 |
+|---|---|
+| `device.get_value(point)` | 所有デバイスで `point.presentValue` を直接取得 |
+| `device.set_value(point, 22.0)` | 所有デバイスで標準のセッターを呼び出す。入力の模擬値も更新可能 |
+| `await client.read_value(point)` | 登録先へ ReadProperty を送り、現在の `presentValue` を取得 |
+| `await client.write_value(point, 24.0, priority=8)` | 登録先へ WriteProperty を送る。優先度は省略可能 |
+| `await client.release_value(point, priority=8)` | 指定した優先度の指令を BACnet の Null で解除。省略時は 16 |
+
+取得した値は `Real`、`BinaryPV`、`CharacterString` などの標準型です。ローカルの `get_value` と `set_value` には名前、`("analogValue", 1)`、`point.objectIdentifier` も渡せます。既存の `point.presentValue` や BAC0 の文字列 API も使えます。
+
+通信するメソッドは、インスタンスの所属先と現在の登録を確認して宛先を決めます。同名・同番号のポイントが別の機器にあっても区別できます。別の Lab、登録解除済みのポイント、終了したデバイスの古い参照は使用できません。自分自身のポイントには `get_value` と `set_value` を使います。
+
+優先度制御に対応するポイントでは、1 が最優先で 16 が最低です。標準の出力では `set_value` と優先度を省略した `write_value` は優先度 16 で動作します。優先度 8 の指令中に `set_value(point, 22.0)` を呼んでも、8 の指令が優先されます。8 を解除すると次の有効な指令が反映され、全て解除すると `relinquishDefault` に戻ります。読み取り専用のポイントへの遠隔書き込みは `writeAccessDenied` になります。
+
 ### オブジェクトの登録
 
 `points = device.objects` として使います。`Lab.device()`、`BacnetService.create_device()`、`BAC0.start(shared=lab)` で作ったデバイスで共通です。各メソッドは登録済みの標準オブジェクトを返します。
