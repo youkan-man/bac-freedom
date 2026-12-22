@@ -2,6 +2,7 @@
 
 import asyncio
 import socket
+from ipaddress import IPv4Interface
 
 import pytest
 from bacpypes3.vlan import VirtualNetwork
@@ -10,6 +11,29 @@ from conftest import deadline, independent_client, wire_discover
 from bacfreedom import Lab
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("prefix", [16, 24, 32])
+@deadline(4)
+async def test_lab_binds_only_the_configured_address(udp_port, monkeypatch, prefix):
+    interface = IPv4Interface(f"127.0.0.1/{prefix}")
+    bindings = []
+    bind = socket.socket.bind
+
+    def record_bind(sock, endpoint):
+        if sock.family == socket.AF_INET and sock.type == socket.SOCK_DGRAM:
+            bindings.append(endpoint)
+        return bind(sock, endpoint)
+
+    monkeypatch.setattr(socket.socket, "bind", record_bind)
+    async with Lab(ip=str(interface), port=udp_port) as lab:
+        meter = lab.device()
+        reader = lab.device(network=2001)
+        point = meter.objects.accumulator("Energy", 12)
+        assert await reader.read_value(point) == 12
+        port = lab.app.get_object_name("NetworkPort-1")
+        assert bytes(port.ipSubnetMask) == interface.netmask.packed
+    assert bindings == [("127.0.0.1", udp_port)]
 
 
 async def test_removing_one_device_keeps_sibling_online(udp_port):

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
-import os
 import socket
 import uuid
 from functools import partial
@@ -306,14 +305,13 @@ class _ManagedApplication(Application):
 
 
 class _DatagramProtocol(asyncio.DatagramProtocol):
-    def __init__(self, server: _ExclusiveDatagramServer, destination: Any) -> None:
+    def __init__(self, server: _ExclusiveDatagramServer) -> None:
         self.server = server
-        self.destination = destination
 
     def datagram_received(self, data: bytes, address: tuple[str, int]) -> None:
         if self.server.closed or address == self.server.address.addrTuple:
             return
-        pdu = PDU(data, source=IPv4Address(address), destination=self.destination)
+        pdu = PDU(data, source=IPv4Address(address), destination=self.server.address)
         task = asyncio.create_task(self.server.response(pdu))
         self.server.tasks.add(task)
         task.add_done_callback(self.server.received)
@@ -326,43 +324,23 @@ class _ExclusiveDatagramServer(Server[PDU]):
         super().__init__()
         self.address = address
         self.local_transport: asyncio.DatagramTransport | None = None
-        self.broadcast_transport: asyncio.DatagramTransport | None = None
         self.tasks: set[asyncio.Task] = set()
         self.closed = False
 
     async def start(self) -> None:
-        destinations = [(self.address.addrTuple, self.address)]
-        broadcast = self.address.addrBroadcastTuple
-        if os.name != "nt" and broadcast != self.address.addrTuple:
-            destinations.append((broadcast, LocalBroadcast()))
-        sockets: list[socket.socket] = []
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            # Bind before creating any tasks or applications.  A conflict is
-            # reported immediately, even if another program uses REUSEPORT.
-            for endpoint, _ in destinations:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sockets.append(sock)
-                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                sock.setblocking(False)
-                sock.bind(endpoint)
-            loop = asyncio.get_running_loop()
-            for index, (sock, (_, destination)) in enumerate(
-                zip(sockets, destinations, strict=True)
-            ):
-                transport, _ = await loop.create_datagram_endpoint(
-                    lambda destination=destination: _DatagramProtocol(self, destination),
-                    sock=sock,
-                )
-                if index == 0:
-                    self.local_transport = transport
-                else:
-                    self.broadcast_transport = transport
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            # Outbound broadcasts use the same socket as unicast traffic.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.setblocking(False)
+            sock.bind(self.address.addrTuple)
+            self.local_transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                lambda: _DatagramProtocol(self), sock=sock
+            )
         except BaseException:
-            self.close()
-            for sock in sockets:
-                sock.close()
+            sock.close()
             raise
 
     def received(self, task: asyncio.Task) -> None:
@@ -392,9 +370,8 @@ class _ExclusiveDatagramServer(Server[PDU]):
 
     def close(self) -> None:
         self.closed = True
-        for transport in (self.local_transport, self.broadcast_transport):
-            if transport is not None:
-                transport.close()
+        if self.local_transport is not None:
+            self.local_transport.close()
         for task in tuple(self.tasks):
             task.cancel()
 

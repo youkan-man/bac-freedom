@@ -35,8 +35,9 @@ async def test_global_who_is_reaches_virtual_devices(udp_port):
         assert replies[1002][1] == (2000, b"\x02")
 
 
-async def test_same_object_identifier_reads_and_writes_are_isolated(udp_port):
-    async with Lab(port=udp_port) as lab, independent_client() as client:
+@pytest.mark.parametrize("prefix", [24, 32])
+async def test_same_object_identifier_reads_and_writes_are_isolated(udp_port, prefix):
+    async with Lab(ip=f"127.0.0.1/{prefix}", port=udp_port) as lab, independent_client() as client:
         first = lab.device(device_id=1001, mac=1, name="AHU-1")
         second = lab.device(device_id=1002, mac=2, name="AHU-2")
         first.add_analog_value("Temperature", 1, 21.5)
