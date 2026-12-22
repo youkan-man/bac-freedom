@@ -17,6 +17,7 @@ from bacpypes3.local.multistate import (
 from bacpypes3.object import AccumulatorObject, DeviceObject, NetworkPortObject, Object
 from bacpypes3.primitivedata import ObjectIdentifier, ObjectType
 
+from ._worker import on_worker
 from .device import VirtualDevice
 from .objects import (
     build_point,
@@ -39,7 +40,9 @@ class ObjectFactory:
 
     def __init__(self, device: VirtualDevice) -> None:
         self._device = device
+        self._worker = device._worker
 
+    @on_worker
     def __getitem__(self, key: str | tuple[str | int, int]) -> Object:
         self._device._ensure_open()
         app = self._device.app
@@ -47,15 +50,18 @@ class ObjectFactory:
             return app.objectName[key]
         return app.objectIdentifier[ObjectIdentifier(key)]
 
+    @on_worker
     def __iter__(self) -> Iterator[Object]:
         """Iterate over the same objects as Application.iter_objects(), including system objects."""
         self._device._ensure_open()
-        return self._device.app.iter_objects()
+        objects = self._device.app.iter_objects()
+        return iter(tuple(objects)) if self._worker else objects
 
     def add(self, obj: _T, *, writable: bool = True) -> _T:
         """Register an existing native instance without replacing it."""
         return self._device.add_object(obj, writable=writable)
 
+    @on_worker
     def create(
         self,
         cls: type[_T],
@@ -98,6 +104,7 @@ class ObjectFactory:
         app = self._device.app
         return resolve_objects(definitions, names=app.objectName, identifiers=app.objectIdentifier)
 
+    @on_worker
     def create_many(self, definitions: Iterable[Mapping[str, Any]]) -> tuple[Object, ...]:
         """Apply reusable CLI-style definitions in order. Roll back this batch on failure."""
         if isinstance(definitions, (Mapping, str, bytes)):
@@ -116,6 +123,7 @@ class ObjectFactory:
             raise
         return objects
 
+    @on_worker
     def _point(
         self,
         kind: str,

@@ -2,6 +2,7 @@
 
 import asyncio
 import socket
+from concurrent.futures import Future
 from dataclasses import FrozenInstanceError
 from typing import get_type_hints
 from unittest.mock import Mock, create_autospec
@@ -10,6 +11,23 @@ import pytest
 from conftest import deadline, independent_client, wire_discover
 
 from bacfreedom import BacnetService, BacnetServiceProtocol, BacnetSettings, Lab
+
+
+class _Signal:
+    """One-shot test signal shared by the test loop and the service loop."""
+
+    def __init__(self):
+        self.future = Future()
+
+    def set(self):
+        if not self.future.done():
+            self.future.set_result(None)
+
+    def is_set(self):
+        return self.future.done()
+
+    async def wait(self):
+        await asyncio.shield(asyncio.wrap_future(self.future))
 
 
 class _TemperatureConsumer:
@@ -57,6 +75,9 @@ def test_service_can_be_resolved_synchronously_without_socket_or_event_loop(udp_
                 "remove_device",
                 "register_routes",
                 "discover",
+                "submit",
+                "call",
+                "invoke",
             ):
                 member = getattr(api, name)
                 if isinstance(member, property):
@@ -156,8 +177,8 @@ async def test_context_failure_closes_service_and_same_loop_restart_is_empty(udp
 async def test_concurrent_starts_and_cancelled_queued_waiter_share_one_lab(udp_port, monkeypatch):
     service = BacnetService(BacnetSettings(port=udp_port))
     original_start = Lab.start
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    entered = _Signal()
+    release = _Signal()
     starts = 0
 
     async def paused_start(lab):
@@ -200,13 +221,11 @@ async def test_concurrent_starts_and_cancelled_queued_waiter_share_one_lab(udp_p
 async def test_cancelled_active_start_rolls_back_bound_socket_and_can_retry(udp_port, monkeypatch):
     service = BacnetService(BacnetSettings(port=udp_port))
     original_start = Lab.start
-    bound = asyncio.Event()
-    release = asyncio.Event()
-    opened_labs = []
+    bound = _Signal()
+    release = _Signal()
 
     async def paused_after_bind(lab):
         result = await original_start(lab)
-        opened_labs.append(lab)
         bound.set()
         await release.wait()
         return result
@@ -229,8 +248,6 @@ async def test_cancelled_active_start_rolls_back_bound_socket_and_can_retry(udp_
             if not startup.done():
                 startup.cancel()
             await asyncio.gather(startup, return_exceptions=True)
-            for lab in opened_labs:
-                await lab.aclose()
             await service.aclose()
     async with service:
         assert service.create_device().Boid == 1
@@ -242,12 +259,10 @@ async def test_cancelled_close_waiter_finishes_owned_cleanup(udp_port, monkeypat
     service = await BacnetService(BacnetSettings(port=udp_port)).start()
     device = service.create_device()
     original_close = Lab.aclose
-    closing = asyncio.Event()
-    release = asyncio.Event()
-    closing_labs = []
+    closing = _Signal()
+    release = _Signal()
 
     async def paused_close(lab):
-        closing_labs.append(lab)
         closing.set()
         await release.wait()
         await original_close(lab)
@@ -272,8 +287,6 @@ async def test_cancelled_close_waiter_finishes_owned_cleanup(udp_port, monkeypat
             if not closer.done():
                 closer.cancel()
             await asyncio.gather(closer, return_exceptions=True)
-            for lab in closing_labs:
-                await original_close(lab)
     await service.aclose()
 
 
@@ -282,14 +295,12 @@ async def test_cancelled_close_queued_behind_startup_still_closes_endpoint(udp_p
     service = BacnetService(BacnetSettings(port=udp_port))
     original_start = Lab.start
     original_close = Lab.aclose
-    bound = asyncio.Event()
-    release_start = asyncio.Event()
-    entered_close = asyncio.Event()
-    opened_labs = []
+    bound = _Signal()
+    release_start = _Signal()
+    entered_close = _Signal()
 
     async def paused_start(lab):
         result = await original_start(lab)
-        opened_labs.append(lab)
         bound.set()
         await release_start.wait()
         return result
@@ -306,9 +317,7 @@ async def test_cancelled_close_queued_behind_startup_still_closes_endpoint(udp_p
         try:
             await bound.wait()
             closer = asyncio.create_task(service.aclose())
-            # Let the caller create its owned close task and let that task
-            # reach the lifecycle lock still held by the paused startup.
-            await asyncio.sleep(0)
+            # Let close signal the worker while startup is paused.
             await asyncio.sleep(0)
             assert not startup.done() and not closer.done()
             assert not entered_close.is_set()
@@ -330,8 +339,6 @@ async def test_cancelled_close_queued_behind_startup_still_closes_endpoint(udp_p
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            for lab in opened_labs:
-                await original_close(lab)
             await service.aclose()
     async with service:
         assert service.create_device().Boid == 1
@@ -352,28 +359,51 @@ async def test_bind_failure_does_not_poison_injected_service(udp_port):
 
 
 @deadline(4)
-async def test_foreign_event_loop_cannot_mutate_or_close_owned_service(udp_port):
+async def test_caller_loops_can_exit_between_start_use_close_and_restart(udp_port):
     service = BacnetService(BacnetSettings(port=udp_port))
-    # Closing an unstarted dependency must not choose its owning event loop.
     await asyncio.to_thread(lambda: asyncio.run(service.aclose()))
-
-    async def misuse_active_service():
-        with pytest.raises(RuntimeError, match="loop"):
-            await service.start()
-        with pytest.raises(RuntimeError, match="loop"):
-            service.create_device()
-        with pytest.raises(RuntimeError, match="loop"):
-            await service.aclose()
-
-    async with service:
-        original = service.create_device()
-        await asyncio.to_thread(lambda: asyncio.run(misuse_active_service()))
-        assert service.is_running and service.get_device(original.Boid) is original
-
-    async def restart_in_foreign_loop():
-        with pytest.raises(RuntimeError, match="loop"):
-            await service.start()
-
-    await asyncio.to_thread(lambda: asyncio.run(restart_in_foreign_loop()))
-    assert not service.is_running
+    await asyncio.to_thread(lambda: asyncio.run(service.start()))
+    try:
+        original = await asyncio.to_thread(service.create_device)
+        assert await service.start() is service
+        assert service.get_device(original.Boid) is original
+        replies = await asyncio.to_thread(lambda: asyncio.run(service.discover(timeout=0.05)))
+        assert [iam.iAmDeviceIdentifier[1] for iam in replies] == [original.Boid]
+        await asyncio.to_thread(lambda: asyncio.run(service.aclose()))
+        assert original.closed and not service.is_running
+        await asyncio.to_thread(service.start_sync)
+        assert service.devices == ()
+        assert service.create_device().Boid == 1
+    finally:
+        await service.aclose()
     _assert_port_available(udp_port)
+
+
+@deadline(4)
+async def test_last_start_cancelled_just_after_worker_became_ready(udp_port, monkeypatch):
+    service = BacnetService(BacnetSettings(port=udp_port))
+    original_start = Lab.start
+    bound, release = _Signal(), _Signal()
+
+    async def paused_start(lab):
+        result = await original_start(lab)
+        bound.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(Lab, "start", paused_start)
+    startup = asyncio.create_task(service.start())
+    try:
+        await bound.wait()
+        release.set()
+        # Hold this caller loop until the worker has signalled readiness.
+        # The caller is cancelled before its async context can be entered.
+        service._worker.ready.result(timeout=2)
+        startup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await startup
+        assert not service.is_running
+        _assert_port_available(udp_port)
+    finally:
+        release.set()
+        await service.aclose()

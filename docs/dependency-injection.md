@@ -8,7 +8,7 @@
 | `BacnetService` | Lab を所有し、起動・終了とデバイス管理を行う実装 |
 | `BacnetServiceProtocol` | 利用側のクラスが依存する操作・属性のインターフェース |
 
-`BacnetSettings(...)` と `BacnetService(...)` のコンストラクタはネットワーク接続を開始せず、実行中のイベントループも必要としません。起動は `await service.start()` または `async with service` で行います。
+`BacnetSettings(...)` と `BacnetService(...)` のコンストラクタはネットワーク接続を開始せず、実行中のイベントループも必要としません。同期アプリケーションは `with service`、非同期アプリケーションは `async with service` で起動・終了します。
 
 ## コンストラクタから受け取る
 
@@ -62,6 +62,51 @@ python examples/dependency_injection.py
 サービスはアプリケーション全体で共有し、[ObjectFactory](configuration.md#オブジェクトの登録) はデバイスごとの `device.objects` を使います。機器ごとにポイントを定義する関数には、その機器の `device.objects` だけを渡せます。
 
 3台の Device ID と MAC は自動割当てです。読出しは各デバイスの BACnet アドレスを通る実際の要求応答で行います。結果と割当てられた ID を出力し、コンテキスト終了時に全デバイスが閉じたことも確認します。
+
+## 複数のスレッドから呼び出す
+
+サービスを起動すると、専用スレッドで1つの asyncio イベントループが動きます。Lab、UDP ソケット、仮想デバイス、BACnet の通信タスクはすべてこのループで管理します。起動したスレッドとは別のスレッドやイベントループから、同じサービスを利用できます。呼び出し元のイベントループが終了しても、サービスは稼働を続けます。
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from bacfreedom import BacnetService
+
+with BacnetService() as service:
+    meter = service.create_device(key="meter")
+    total = meter.objects.accumulator("Total")
+    reader = service.create_device(key="reader")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(meter.add_pulses, [total] * 100))
+
+    pending = service.submit(reader.read_value, total)
+    assert meter.get_value(total) == 100
+    assert pending.result(timeout=3) == 100
+```
+
+`create_device()`、`device.objects` による登録と検索、`get_value()`、`set_value()`、`add_pulses()` は内部で専用ループへ処理を渡し、結果を返します。デバイス ID やオブジェクト番号の採番と登録は、1回の呼び出しの中で完了します。非同期コードでは、これまで通り `await reader.read_value(total)` や `await service.discover()` を使えます。
+
+### 呼び出し方を選ぶ
+
+| 用途 | 呼び出し例 | 結果 |
+|---|---|---|
+| 同期スレッドから処理を依頼し、後で結果を受け取る | `pending = service.submit(reader.read_value, total)` | `concurrent.futures.Future`。取得は `pending.result(timeout=3)` |
+| 同期スレッドで完了を待つ | `service.call(reader.read_value, total)` | 値または例外 |
+| 呼び出し元のイベントループを止めずに待つ | `await service.invoke(meter.get_value, total)` | 値または例外 |
+
+いずれも関数と引数を分けて渡します。非同期関数も専用ループ上で呼び出します。`result(timeout=...)` のタイムアウトは待機を打ち切ります。処理自体をキャンセルする場合は `pending.cancel()` を呼んでください。開始済みの書き込みは取り消せない場合があります。
+
+- ポイントは同じ BAC0／BACpypes3 オブジェクトです。別スレッドで `point.presentValue` を直接変更すると、サービスの制御を通りません。`device.set_value(point, value)` を使ってください。ネイティブ API を直接扱う処理は関数にまとめて `service.call()` または `service.invoke()` に渡せます。
+- 複数の同期操作を途中で他の呼び出しに割り込まれずに実行するには、短い同期関数にまとめて渡します。非同期処理は `await` の間に他の通信も進みます。専用スレッド内での長いブロッキング処理や、同じサービスの Future に対する `.result()` は避けてください。
+- `device.write()`、`device.i_am()`、`device.discover()`、`device.disconnect()` は、呼び出し元にイベントループがあればそこで await できる Future を、同期スレッドでは `concurrent.futures.Future` を返します。
+- `device.cov(..., callback=...)` の通知は、登録時に実行中のイベントループがあればそのループで順番に届きます。登録したループを閉じる前に `device.cancel_cov(id)` を呼んでください。同期スレッドからの登録では専用ループがコールバックを実行するので、短時間で処理してください。
+- 外部の BAC0／BACpypes3 クライアントを使う場合、`await service.register_routes(client)` はそのクライアントのイベントループから呼びます。
+
+[examples/threaded_service.py](../examples/threaded_service.py) では4スレッドで積算し、同期・非同期の両方から同じ値を BACnet 経由で読み出します。
+
+```bash
+python examples/threaded_service.py
+```
 
 ## アプリケーション全体のリソースとして登録する
 
@@ -127,14 +172,15 @@ fake.get_device.assert_called_once_with("ahu/a")
 | `await remove_device(device)` | 対象のデバイスだけを終了・削除 |
 | `await register_routes(client)` | 外部 BAC0／BACpypes3 クライアントへ経路を登録 |
 | `await discover(timeout=0.3)` | 仮想ネットワークで Who-Is 探索 |
+| `submit(fn, ...)` / `call(fn, ...)` / `await invoke(fn, ...)` | 専用ループで関数を実行 |
 
 ID の自動割当ては1つのサービスが所有する Lab 内で共有されます。複数の利用側から作成しても、既存デバイスとルーターの ID を避けます。個別の ID は `device.identity.device_id` から取得してください。
 
 起動前・停止後でも `endpoint` と `devices`、具体実装の `is_running` は参照できます。`endpoint` は設定した共有 IP・ポート、稼働していないときの `devices` は空のタプル、`is_running` は `False` です。デバイス作成・検索・削除・探索などの操作には、サービスが稼働中であることが必要です。
 
-所有者は `BacnetService` の `start()`・`aclose()`、または非同期コンテキストマネージャーを使用します。稼働中の `start()` と停止済みの `aclose()` を繰り返しても、接続や終了処理を重複させません。同じ asyncio イベントループでの再起動では新しい空の Lab を作り、前回の `VirtualDevice` 参照は閉じたままです。デバイスは再起動後に作成してください。
+所有者は同期なら `start_sync()` と `close()`、非同期なら `await start()` と `await aclose()` を使用できます。同時に起動しても専用スレッドと UDP 入口は1つです。起動を待つ全員がキャンセルした場合は取得済みのリソースを解放します。
 
-最初の起動に使ったイベントループとの対応は、停止後も保持します。操作と再起動には同じループを使い、別のイベントループや同期ワーカースレッドから直接呼び出す使い方には対応しません。
+停止を開始すると新たな呼び出しの受け付けを止め、未完了の処理をキャンセルし、デバイスと UDP ソケットを閉じて専用スレッドの終了を待ちます。停止の待機中に呼び出し元がキャンセルされても後片付けを完了します。再起動時は新しい空の Lab を作ります。以前のデバイスやポイントは再利用できません。
 
 ライフサイクルの所有者は1か所に置きます。利用側ごとの入退場を参照数で管理する構成ではないため、同じサービスを独立した複数の `async with` で所有しません。サービスを借りるタスクの終了を待ってから、所有者が共有リソースを閉じます。
 

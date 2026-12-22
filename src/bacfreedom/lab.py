@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import TYPE_CHECKING
 
 from bacpypes3.pdu import RemoteBroadcast
 
@@ -16,6 +17,9 @@ from .identity import (
 )
 from .transport import SharedTransport
 
+if TYPE_CHECKING:
+    from ._worker import Worker
+
 
 class Lab:
     """A BACnet/IP router and any number of independent virtual BAC0 devices."""
@@ -28,6 +32,7 @@ class Lab:
         ip_network=1,
         router_device_id=4194302,
     ):
+        self._worker: Worker | None = None
         self._transport = SharedTransport(
             ip=ip,
             port=port,
@@ -79,6 +84,7 @@ class Lab:
         self._loop = asyncio.get_running_loop()
         self._close_lock = asyncio.Lock()
         await self._transport.start()
+        self.app._worker = self._worker
         self._started = True
         self._closing = False
         self._close_task = None
@@ -219,6 +225,13 @@ class Lab:
     async def _close_all(self):
         errors = []
         try:
+            # COV receivers send an unsubscribe during cancellation. Keep all
+            # peers reachable until those requests have completed.
+            receivers = [task for device in self.devices for task in device.cov_tasks.values()]
+            for task in receivers:
+                task.cancel()
+            if receivers:
+                await asyncio.gather(*receivers, return_exceptions=True)
             for device in self.devices:
                 try:
                     await self._remove_device(device)

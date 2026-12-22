@@ -8,15 +8,24 @@ startup and shutdown; consumers do not borrow separate lifecycle contexts.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
+from concurrent.futures import CancelledError, Future
 from dataclasses import asdict, dataclass
-from typing import Protocol, runtime_checkable
+from ipaddress import IPv4Interface
+from threading import Lock
+from typing import ParamSpec, Protocol, TypeVar, runtime_checkable
 
 from BAC0.scripts.Lite import Lite
 from bacpypes3.apdu import IAmRequest
 from bacpypes3.app import Application
 
+from ._worker import Worker, WorkerStopped
 from .device import VirtualDevice
 from .lab import Lab
+from .transport import register_app_routes
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,30 +78,31 @@ class BacnetServiceProtocol(Protocol):
 
     async def discover(self, timeout: float = 0.3) -> list[IAmRequest]: ...
 
+    def submit(
+        self, fn: Callable[_P, _T | Awaitable[_T]], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> Future[_T]: ...
+
+    def call(
+        self, fn: Callable[_P, _T | Awaitable[_T]], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _T: ...
+
+    async def invoke(
+        self, fn: Callable[_P, _T | Awaitable[_T]], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _T: ...
+
 
 class BacnetService:
-    """Own one shared Lab for the lifetime of an application DI scope.
-
-    Construction is synchronous and performs no network I/O.  ``start`` binds
-    the instance to its first event loop.  Repeated startup/shutdown calls are
-    idempotent and serialized; restarting on that same loop creates a fresh,
-    empty Lab.  Use a new service instance for another loop.
-
-    Cancelling an active startup rolls it back before another startup can run.
-    Shutdown finishes even if its caller is cancelled, then propagates that
-    cancellation.  Enter the context only at the lifecycle-owning composition
-    root, not separately in each consumer of this singleton service.
-    """
+    """Thread-safe DI entry point. One running service owns one Lab and worker loop."""
 
     def __init__(self, settings: BacnetSettings | None = None) -> None:
         if settings is not None and not isinstance(settings, BacnetSettings):
             raise TypeError("settings must be a BacnetSettings instance")
         self._settings = settings if settings is not None else BacnetSettings()
-        self._lab = Lab(**asdict(self._settings))
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._lifecycle_lock: asyncio.Lock | None = None
-        self._is_running = False
-        self._needs_new_lab = False
+        self._endpoint = f"{IPv4Interface(self._settings.ip).ip}:{self._settings.port}"
+        self._lock = Lock()
+        self._worker: Worker | None = None
+        self._starters = 0
+        self._claimed = False
 
     @property
     def settings(self) -> BacnetSettings:
@@ -100,91 +110,144 @@ class BacnetService:
 
     @property
     def endpoint(self) -> str:
-        """The configured endpoint, also available while the service is stopped."""
-        return self._lab.endpoint
+        return self._endpoint
 
     @property
     def devices(self) -> tuple[VirtualDevice, ...]:
-        """Snapshot of active devices; empty outside the running lifecycle."""
-        return self._lab.devices if self._is_running else ()
+        """Snapshot captured on the worker, empty while stopped or stopping."""
+        try:
+            worker = self._active()
+            return worker.call(lambda: worker.lab.devices)
+        except (WorkerStopped, CancelledError):
+            return ()
 
     @property
     def is_running(self) -> bool:
-        return self._is_running
+        with self._lock:
+            return self._worker is not None and self._worker.running
 
-    def _check_loop(self) -> asyncio.AbstractEventLoop:
-        loop = asyncio.get_running_loop()
-        if self._loop is not None and loop is not self._loop:
-            raise RuntimeError(
-                "BacnetService belongs to its first event loop; create another service for this loop"
-            )
-        return loop
+    def _active(self) -> Worker:
+        with self._lock:
+            if self._worker is None or not self._worker.running:
+                raise WorkerStopped()
+            return self._worker
 
-    def _running_lab(self) -> Lab:
-        if not self._is_running:
-            raise RuntimeError("BacnetService is not running; call start() or use async with")
-        self._check_loop()
-        return self._lab
+    def _begin_start(self) -> tuple[Worker, bool]:
+        with self._lock:
+            worker = self._worker
+            if worker is None or worker.stopped.done():
+                worker = Worker(asdict(self.settings))
+                worker.thread.start()
+                self._worker = worker
+                self._starters = 0
+                self._claimed = False
+            elif worker.closing:
+                if worker.owner:
+                    raise WorkerStopped()
+                return worker, False
+            self._starters += 1
+            return worker, True
 
-    async def start(self) -> BacnetService:
-        loop = self._check_loop()
-        if self._loop is None:
-            self._loop = loop
-            self._lifecycle_lock = asyncio.Lock()
-        assert self._lifecycle_lock is not None
-        async with self._lifecycle_lock:
-            if self._is_running:
-                return self
-            if self._needs_new_lab:
-                self._lab = Lab(**asdict(self._settings))
-                self._needs_new_lab = False
-            try:
-                await self._lab.start()
-            except BaseException:
-                self._needs_new_lab = True
-                # Also cover a startup hook failing/cancelling after Lab.start
-                # has successfully opened its endpoint.
-                await self._finish_cleanup(asyncio.create_task(self._lab.aclose()))
-                raise
-            self._is_running = True
-        return self
+    def _end_start(self, worker: Worker, cancelled: bool = False) -> bool:
+        # A caller cancelling its wait must not tear down another caller's startup.
+        with self._lock:
+            if worker is not self._worker:
+                return False
+            self._starters -= 1
+            # The worker may be ready while every caller is still waiting to
+            # enter its context. At least one start must actually return.
+            if not cancelled:
+                self._claimed = True
+            elif not self._starters and not self._claimed:
+                worker.stop(abort_start=True)
+                return True
+            return False
+
+    def _begin_close(self) -> Worker | None:
+        with self._lock:
+            worker = self._worker
+            if worker is not None and not worker.stopped.done():
+                worker.stop()
+                return worker
+        return None
 
     @staticmethod
-    async def _finish_cleanup(task: asyncio.Task[None]) -> None:
+    async def _wait_stopped(worker: Worker) -> None:
+        # Never propagate caller cancellation to the shared completion future.
+        stopped = asyncio.wrap_future(worker.stopped)
         cancelled = False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-            except BaseException:
-                break
+        try:
+            while not stopped.done():
+                try:
+                    await asyncio.shield(stopped)
+                except asyncio.CancelledError:
+                    cancelled = True
+            stopped.result()
+        finally:
+            worker.thread.join()
         if cancelled:
-            try:
-                task.result()
-            except BaseException as error:
-                raise asyncio.CancelledError from error
             raise asyncio.CancelledError
-        task.result()
 
-    async def _close_locked(self) -> None:
-        assert self._lifecycle_lock is not None
-        async with self._lifecycle_lock:
-            if not self._is_running:
-                return
-            self._is_running = False
-            try:
-                await self._lab.aclose()
-            finally:
-                self._needs_new_lab = True
+    async def start(self) -> BacnetService:
+        while True:
+            worker, starting = self._begin_start()
+            if starting:
+                break
+            await self._wait_stopped(worker)
+        cancelled = False
+        try:
+            if not worker.ready.done():
+                await asyncio.shield(asyncio.wrap_future(worker.ready))
+            worker.ready.result()
+            return self
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            if self._end_start(worker, cancelled):
+                await self._wait_stopped(worker)
+
+    def start_sync(self) -> BacnetService:
+        """Start from a synchronous composition root without a caller event loop."""
+        while True:
+            worker, starting = self._begin_start()
+            if starting:
+                break
+            worker.stopped.result()
+        try:
+            worker.ready.result()
+            return self
+        finally:
+            self._end_start(worker)
 
     async def aclose(self) -> None:
-        if self._loop is None:
-            return
-        self._check_loop()
-        # The owned task also protects a close waiting for startup's lock: a
-        # cancelled waiter must not leave the newly started endpoint running.
-        await self._finish_cleanup(asyncio.create_task(self._close_locked()))
+        worker = self._begin_close()
+        if worker is not None:
+            await self._wait_stopped(worker)
+
+    def close(self) -> None:
+        worker = self._begin_close()
+        if worker is not None:
+            worker.thread.join()
+            worker.stopped.result()
+
+    def submit(
+        self, fn: Callable[_P, _T | Awaitable[_T]], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> Future[_T]:
+        """Queue a function or coroutine function and return a concurrent future."""
+        return self._active().submit(fn, *args, **kwargs)
+
+    def call(
+        self, fn: Callable[_P, _T | Awaitable[_T]], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _T:
+        """Run a call on the service loop and block the calling thread for its result."""
+        return self._active().call(fn, *args, **kwargs)
+
+    async def invoke(
+        self, fn: Callable[_P, _T | Awaitable[_T]], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _T:
+        """Run a call on the service loop without blocking the caller's event loop."""
+        return await self._active().invoke(fn, *args, **kwargs)
 
     def create_device(
         self,
@@ -197,8 +260,9 @@ class BacnetService:
         vendor_id: int = 999,
         description: str = "",
     ) -> VirtualDevice:
-        """Create an independent device, allocating omitted IDs/MACs/names."""
-        return self._running_lab().device(
+        worker = self._active()
+        return worker.call(
+            worker.lab.device,
             device_id=device_id,
             mac=mac,
             name=name,
@@ -209,18 +273,36 @@ class BacnetService:
         )
 
     def get_device(self, key_or_device_id: str | int) -> VirtualDevice:
-        return self._running_lab().get(key_or_device_id)
+        worker = self._active()
+        return worker.call(worker.lab.get, key_or_device_id)
 
     async def remove_device(self, device: VirtualDevice | str | int) -> None:
-        await self._running_lab().remove_device(device)
+        worker = self._active()
+        await worker.invoke(worker.lab.remove_device, device)
 
     async def register_routes(self, client: Lite | Application) -> None:
-        """Register this service's virtual networks with a BAC0/BACpypes client."""
-        await self._running_lab().register_routes(client)
+        """Use the caller's loop for an external client's own routing table."""
+        worker = self._active()
+        app = client if isinstance(client, Application) else client.this_application.app
+        owner = getattr(app, "_worker", None)
+        if owner is worker:
+            await worker.invoke(worker.lab.register_routes, app)
+            return
+        networks = await worker.invoke(lambda: worker.lab.networks)
+        if isinstance(owner, Worker):
+            await owner.invoke(register_app_routes, app, networks, self.endpoint)
+        else:
+            await register_app_routes(app, networks, self.endpoint)
 
     async def discover(self, timeout: float = 0.3) -> list[IAmRequest]:
-        """Discover devices by sending Who-Is through the shared router."""
-        return await self._running_lab().discover(timeout=timeout)
+        worker = self._active()
+        return await worker.invoke(worker.lab.discover, timeout=timeout)
+
+    def __enter__(self) -> BacnetService:
+        return self.start_sync()
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
 
     async def __aenter__(self) -> BacnetService:
         return await self.start()

@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import shlex
 import weakref
+from concurrent.futures import Future
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -31,6 +32,7 @@ from bacpypes3.pdu import (
 )
 from bacpypes3.primitivedata import Null, ObjectIdentifier, Unsigned
 
+from ._worker import caller_callback, caller_future, on_worker, scheduled
 from .identity import DeviceIdentity
 from .objects import validate_count
 
@@ -89,12 +91,35 @@ def build_write_request(args: str):
 class VirtualDevice(Lite):
     """One device, one object namespace, one transaction stack, no UDP socket."""
 
+    # Enter the owner loop before BAC0 looks up devices or creates requests.
+    read = on_worker(Lite.read)
+    readMultiple = on_worker(Lite.readMultiple)
+    readRange = on_worker(Lite.readRange)
+    read_priority_array = on_worker(Lite.read_priority_array)
+    read_weeklySchedule = on_worker(Lite.read_weeklySchedule)
+    who_is = on_worker(Lite.who_is)
+    whohas = on_worker(Lite.whohas)
+    iam = on_worker(Lite.iam)
+    whois_router_to_network = on_worker(Lite.whois_router_to_network)
+    use_router = on_worker(Lite.use_router)
+    what_is_network_number = on_worker(Lite.what_is_network_number)
+    init_routing_table = on_worker(Lite.init_routing_table)
+    register_device = on_worker(Lite.register_device)
+    unregister_device = on_worker(Lite.unregister_device)
+    get_device_by_id = on_worker(Lite.get_device_by_id)
+    sim = on_worker(Lite.sim)
+    release = on_worker(Lite.release)
+    out_of_service = on_worker(Lite.out_of_service)
+    is_out_of_service = on_worker(Lite.is_out_of_service)
+    force_reliability = on_worker(Lite.force_reliability)
+
     def __init__(self, lab: Lab, app: _ManagedApplication, identity: DeviceIdentity):
         from .factory import ObjectFactory
 
         # Do not call Lite/Base.__init__: they bind a new IPv4 socket and register
         # process-wide background jobs. Keep all ownership within this instance.
         self._lab = lab
+        self._worker = app._worker = lab._worker
         self.app = app
         self.identity = identity
         self.localIPAddr = IPv4Address(identity.endpoint)
@@ -142,12 +167,28 @@ class VirtualDevice(Lite):
         return self._stopped
 
     @property
-    def tasks(self) -> list[asyncio.Task]:
-        return list(self._owned_tasks)
+    def tasks(self) -> list[asyncio.Future | Future]:
+        worker = self._worker
+        if worker is None or worker.owner:
+            return list(self._owned_tasks)
+        if self.closed:
+            return []
+        return [
+            caller_future(f)
+            for f in worker.call(lambda: [worker.observe(task) for task in self._owned_tasks])
+        ]
 
     @property
     def cov_tasks(self):
-        return dict(self._running_cov_tasks)
+        worker = self._worker
+        if worker is None or worker.owner:
+            return dict(self._running_cov_tasks)
+        if self.closed:
+            return {}
+        futures = worker.call(
+            lambda: {key: worker.observe(task) for key, task in self._running_cov_tasks.items()}
+        )
+        return {key: caller_future(f) for key, f in futures.items()}
 
     def _ensure_open(self) -> None:
         if not self._started or self._closing:
@@ -166,6 +207,7 @@ class VirtualDevice(Lite):
         task.add_done_callback(done)
         return task
 
+    @on_worker
     def add_object(self, obj: _ObjectT, *, writable: bool = True) -> _ObjectT:
         """Register and return the supplied BAC0/BACpypes3 object unchanged.
 
@@ -197,6 +239,7 @@ class VirtualDevice(Lite):
     ) -> AccumulatorObject:
         return self.objects.accumulator(name, value, instance=instance, **properties)
 
+    @on_worker
     def __getitem__(self, key):
         if isinstance(key, tuple):
             key = ObjectIdentifier(key)
@@ -211,10 +254,12 @@ class VirtualDevice(Lite):
             raise ValueError("point is not registered on this device")
         return point
 
+    @on_worker
     def get_value(self, point: _LocalPoint) -> Any:
         """Read this device's current native presentValue without network traffic."""
         return self._local_point(point).presentValue
 
+    @on_worker
     def set_value(self, point: _LocalPoint, value: Any) -> None:
         """Update a local point, including simulated inputs, using its native setter."""
         obj = self._local_point(point)
@@ -224,6 +269,7 @@ class VirtualDevice(Lite):
             self._pulse_remainders.pop(obj, None)
         obj.presentValue = value
 
+    @on_worker
     def add_pulses(self, point: _LocalPoint, pulses: int = 1) -> Unsigned:
         """Simulate physical pulses, retaining fractional counts across calls."""
         obj = self._local_point(point)
@@ -261,7 +307,7 @@ class VirtualDevice(Lite):
         _require_present_value(point)
         app = getattr(point, "_app", None)
         device = getattr(app, "device_object", None)
-        if device is None or app.get_object_id(point.objectIdentifier) is not point:
+        if device is None:
             raise ValueError("point is not registered on a device")
         # Both device IDs and object IDs can be reused after removal.
         try:
@@ -270,17 +316,21 @@ class VirtualDevice(Lite):
             raise ValueError("point is not registered in this Lab") from None
         if owner.app is not app:
             raise ValueError("point is not registered in this Lab")
+        if app.get_object_id(point.objectIdentifier) is not point:
+            raise ValueError("point is not registered on a device")
         if owner is self:
             raise ValueError("use get_value or set_value for a local point")
         owner._ensure_open()
         return self._destination(owner.address)
 
+    @on_worker
     async def read_value(self, point: Object) -> Any:
         """Read an instance on another device in this Lab via BACnet ReadProperty."""
         return await self.app.read_property(
             self._peer_address(point), point.objectIdentifier, PropertyIdentifier.presentValue
         )
 
+    @on_worker
     async def write_value(self, point: Object, value: Any, *, priority: int | None = None) -> None:
         """Write a peer's presentValue through BACnet, respecting its write permissions."""
         address = self._peer_address(point)
@@ -313,49 +363,60 @@ class VirtualDevice(Lite):
             return LocalStation(address.addrAddr)
         return address
 
+    @on_worker
     def build_rp_request(self, args, arr_index=None, vendor_id=0, bacoid=None):
         address, *request = super().build_rp_request(args, arr_index, vendor_id, bacoid)
         return self._destination(address), *request
 
+    @on_worker
     async def build_rpm_request(self, args, vendor_id=0):
         args = [str(self._destination(args[0])), *args[1:]]
         return await super().build_rpm_request(args, vendor_id)
 
+    @on_worker
     async def build_rpm_request_from_regex(self, args, vendor_id=0):
         address, *request = await super().build_rpm_request_from_regex(args, vendor_id)
         return self._destination(address), *request
 
+    @on_worker
     async def build_rpm_request_from_dict(self, request_dict, vendor_id=0):
         request_dict = dict(request_dict, address=str(self._destination(request_dict["address"])))
         return await super().build_rpm_request_from_dict(request_dict, vendor_id)
 
+    @on_worker
     def build_wp_request(self, args, vendor_id=0):
         address, *request = build_write_request(args)
         return self._destination(address), *request
 
+    @on_worker
     async def _write(self, args):
         self._ensure_open()
         return await self.app.write_property(*self.build_wp_request(args))
 
-    def write(self, args) -> asyncio.Task:
-        """Schedule a write; the returned task can also be awaited for completion."""
+    @scheduled
+    def write(self, args) -> asyncio.Future | Future:
+        """Schedule a write and return a future for completion."""
         self._ensure_open()
         return self._spawn(self._write(args))
 
+    @on_worker
     async def _i_am(self):
         self._ensure_open()
         result = self.app.i_am(address=LocalBroadcast())
         if inspect.isawaitable(result):
             await result
 
-    def i_am(self) -> asyncio.Task:
+    @scheduled
+    def i_am(self) -> asyncio.Future | Future:
         self._ensure_open()
         return self._spawn(self._i_am())
 
+    @scheduled
     def discover(self, networks="known", limits=(0, 4194303), global_broadcast=False, reset=False):
         self._ensure_open()
         return self._spawn(self._discover(networks, limits, global_broadcast, reset=reset))
 
+    @on_worker
     async def _discover(
         self, networks="known", limits=(0, 4194303), global_broadcast=False, timeout=3, reset=False
     ):
@@ -396,6 +457,10 @@ class VirtualDevice(Lite):
 
     def cov(self, address, objectID, lifetime=900, confirmed=False, callback=None):
         """Subscribe with an owned task so closing a device cannot stop its peers."""
+        if self._worker is not None and not self._worker.owner:
+            return self._worker.call(
+                self.cov, address, objectID, lifetime, confirmed, caller_callback(callback)
+            )
         self._ensure_open()
         self._next_cov_id += 1
         identifier = self._next_cov_id
@@ -431,6 +496,7 @@ class VirtualDevice(Lite):
         task.add_done_callback(lambda _: self._running_cov_tasks.pop(identifier, None))
         return identifier
 
+    @on_worker
     def cancel_cov(self, task_id):
         task = self._running_cov_tasks.pop(task_id, None)
         if task is not None:
@@ -464,14 +530,21 @@ class VirtualDevice(Lite):
             raise errors[0]
 
     async def aclose(self):
-        await self._lab.remove_device(self)
+        if self.closed:
+            return
+        if self._worker is None:
+            await self._lab.remove_device(self)
+        else:
+            await self._worker.invoke(self._lab.remove_device, self)
 
     async def _disconnect(self):
         await self.aclose()
 
-    def disconnect(self) -> asyncio.Task:
+    @scheduled
+    def disconnect(self) -> asyncio.Future | Future:
         return asyncio.create_task(self.aclose())
 
+    @on_worker
     async def __aenter__(self):
         self._ensure_open()
         return self

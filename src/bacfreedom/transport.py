@@ -35,6 +35,8 @@ from bacpypes3.primitivedata import ObjectIdentifier, ObjectType, Unsigned
 from bacpypes3.service.device import WHO_HAS_TIMEOUT, WHO_IS_TIMEOUT
 from bacpypes3.vlan import VirtualNetwork
 
+from ._worker import Worker, on_worker, scheduled
+
 
 def _integer(value: int, minimum: int, maximum: int, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
@@ -68,12 +70,23 @@ _PORT_IDENTITY = _DEVICE_IDENTITY | {
 class _ManagedApplication(Application):
     """Application with locally owned send tasks and deterministic teardown."""
 
+    _worker: Worker | None = None
+    read_property = on_worker(Application.read_property)
+    write_property = on_worker(Application.write_property)
+    read_property_multiple = on_worker(Application.read_property_multiple)
+    read_object_list = on_worker(Application.read_object_list)
+    read_range = on_worker(Application.read_range)
+    i_am = on_worker(Application.i_am)
+    get_object_id = on_worker(Application.get_object_id)
+    get_object_name = on_worker(Application.get_object_name)
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._owned_tasks: set[asyncio.Task] = set()
         self._read_only: set[Object] = set()
         self._closed = False
 
+    @on_worker
     def add_object(self, obj: Object, *, writable: bool = True) -> None:
         if not isinstance(writable, bool):
             raise ValueError("writable must be a boolean")
@@ -81,6 +94,7 @@ class _ManagedApplication(Application):
         if not writable:
             self._read_only.add(obj)
 
+    @on_worker
     def delete_object(self, obj: Object) -> None:
         super().delete_object(obj)
         self._read_only.discard(obj)
@@ -158,10 +172,12 @@ class _ManagedApplication(Application):
             return LocalStation(address.addrAddr)
         return address
 
+    @scheduled
     def who_is(self, low_limit=None, high_limit=None, address=None, timeout=WHO_IS_TIMEOUT):
         # Its response matcher must use the same source form as request keys.
         return super().who_is(low_limit, high_limit, self._local_destination(address), timeout)
 
+    @scheduled
     def who_has(
         self,
         low_limit=None,
@@ -196,6 +212,7 @@ class _ManagedApplication(Application):
             lifetime,
         )
 
+    @scheduled
     def request(self, apdu: Any) -> asyncio.Future:
         # Same transaction contract as Application.request(), but retain its
         # send task so stopping one virtual device cannot leak work or stop
@@ -252,6 +269,7 @@ class _ManagedApplication(Application):
         if not self._closed:
             await super().indication(apdu)
 
+    @on_worker
     def close(self) -> None:
         if self._closed:
             return
@@ -298,6 +316,7 @@ class _ManagedApplication(Application):
                 node.lan.remove_node(node)
         super().close()
 
+    @on_worker
     async def aclose(self) -> None:
         self.close()
         if self._owned_tasks:
@@ -441,6 +460,31 @@ def _virtual_port(network: int, mac: bytes, interface: str, instance: int) -> Ne
         changesPending=False,
         linkSpeed=0.0,
     )
+
+
+async def register_app_routes(
+    app: Application,
+    networks: tuple[int, ...],
+    endpoint: str,
+    *,
+    child_ip_network: int | None = None,
+) -> None:
+    """Update the receiving application's routing table on its own event loop."""
+    if not isinstance(app, Application):
+        raise TypeError("client must be a BAC0 instance or BACpypes3 Application")
+    adapter = app.nsap.local_adapter
+    if adapter is None:
+        raise ValueError("client has no network adapter")
+    destinations = [network for network in networks if network not in app.nsap.adapters]
+    if child_ip_network is None:
+        if adapter.adapterNet in networks:
+            raise ValueError("client local network conflicts with a virtual network number")
+        router_address = IPv4Address(endpoint)
+    else:
+        router_address = LocalStation(b"\x00")
+        destinations.append(child_ip_network)
+    if destinations:
+        await app.nsap.update_router_references(adapter.adapterNet, router_address, destinations)
 
 
 class SharedTransport:
@@ -623,22 +667,14 @@ class SharedTransport:
         app = client_or_application
         if not isinstance(app, Application):
             app = app.this_application.app
-        if not isinstance(app, Application):
-            raise TypeError("client must be a BAC0 instance or BACpypes3 Application")
-        adapter = app.nsap.local_adapter
-        if adapter is None:
-            raise ValueError("client has no network adapter")
-        if app is not self.app and app not in self._children and adapter.adapterNet in self._vlans:
-            raise ValueError("client local network conflicts with a virtual network number")
-        destinations = [network for network in self.networks if network not in app.nsap.adapters]
-        router_address: Any = IPv4Address(self.endpoint)
-        if app in self._children:
-            router_address = LocalStation(b"\x00")
-            destinations.append(self.ip_network)
-        if destinations:
-            await app.nsap.update_router_references(
-                adapter.adapterNet, router_address, destinations
-            )
+        if app is self.app:
+            return
+        await register_app_routes(
+            app,
+            tuple(self.networks),
+            self.endpoint,
+            child_ip_network=self.ip_network if app in self._children else None,
+        )
 
     @staticmethod
     def get_address(network: int, mac: bytes) -> RemoteStation:

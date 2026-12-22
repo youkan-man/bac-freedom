@@ -141,7 +141,7 @@ bac-freedom serve examples/object_factory.json --duration 5
 
 ## Python の依存性注入で使う
 
-`BacnetService` をアプリケーションの組立て箇所で1つ作り、利用側のコンストラクタには `BacnetServiceProtocol` として渡せます。サービスの生成時には通信を開始せず、所有者が `async with service` で起動・終了します。各利用側は同じサービスを共有して、デバイスの作成・検索・探索を行います。
+`BacnetService` をアプリケーションの組立て箇所で1つ作り、利用側のコンストラクタには `BacnetServiceProtocol` として渡せます。所有者が `with service` または `async with service` で起動すると、専用スレッドで BACnet 通信を処理します。複数の同期スレッドや別々の asyncio イベントループから、同じサービスと仮想デバイスを使えます。
 
 ```python
 from bacfreedom import BacnetServiceProtocol
@@ -155,10 +155,13 @@ class EquipmentSetup:
         return self._bacnet.create_device(name="AHU-A", key="ahu/a")
 ```
 
-標準ライブラリを使って2つの利用側へ同じサービスを注入し、自動割当てしたデバイス間で実際に読み出す例を用意しています。
+同期スレッドからも `device.set_value(point, value)` などを直接呼べます。通信結果を後で受け取る場合は `pending = service.submit(reader.read_value, point)` で依頼し、`pending.result(timeout=3)` で取得します。非同期コードでは `await reader.read_value(point)` を使えます。
+
+[依存性注入の例](examples/dependency_injection.py) と [4スレッドから積算する例](examples/threaded_service.py) を実行できます。
 
 ```bash
 python examples/dependency_injection.py
+python examples/threaded_service.py
 ```
 
 アプリケーション単位のリソース管理、コンテナ向けのプロバイダー、モックへの差替えは [依存性注入のガイド](docs/dependency-injection.md) を参照してください。
