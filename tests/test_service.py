@@ -71,6 +71,7 @@ def test_service_can_be_resolved_synchronously_without_socket_or_event_loop(udp_
                 "endpoint",
                 "devices",
                 "create_device",
+                "create_device_async",
                 "get_device",
                 "remove_device",
                 "register_routes",

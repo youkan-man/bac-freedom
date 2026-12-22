@@ -71,6 +71,7 @@ class _ManagedApplication(Application):
     """Application with locally owned send tasks and deterministic teardown."""
 
     _worker: Worker | None = None
+    _router: SharedTransport | None = None
     read_property = on_worker(Application.read_property)
     write_property = on_worker(Application.write_property)
     read_property_multiple = on_worker(Application.read_property_multiple)
@@ -244,7 +245,7 @@ class _ManagedApplication(Application):
         else:
             raise TypeError("APDU must be a confirmed or unconfirmed request")
 
-        task = asyncio.create_task(ApplicationServiceElement.request(self, apdu))
+        task = asyncio.create_task(self._send_request(apdu))
         self._owned_tasks.add(task)
 
         def sent(completed: asyncio.Task) -> None:
@@ -264,6 +265,20 @@ class _ManagedApplication(Application):
 
         task.add_done_callback(sent)
         return future
+
+    async def _send_request(self, apdu: Any) -> None:
+        # Concurrent first reads to one VLAN can otherwise start overlapping
+        # Who-Is-Router requests and complete one BACpypes future twice.
+        destination = apdu.pduDestination
+        if (
+            self._router is not None
+            and isinstance(destination, RemoteStation)
+            and destination.addrNet in self._router._vlans
+        ):
+            local = self.nsap.local_adapter.adapterNet
+            if not await self.nsap.router_info_cache.get_path_info(local, destination.addrNet):
+                await self._router.register_routes(self)
+        await ApplicationServiceElement.request(self, apdu)
 
     async def indication(self, apdu: Any) -> None:
         if not self._closed:
@@ -342,12 +357,14 @@ class _ExclusiveDatagramServer(Server[PDU]):
     def __init__(self, address: IPv4Address) -> None:
         super().__init__()
         self.address = address
+        self.socket: socket.socket | None = None
         self.local_transport: asyncio.DatagramTransport | None = None
         self.tasks: set[asyncio.Task] = set()
         self.closed = False
 
     async def start(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket = sock
         try:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -639,6 +656,7 @@ class SharedTransport:
                 _virtual_port(network, mac, self._vlans[network].name, 1),
             ]
         )
+        app._router = self
         self._children[app] = (network, mac, device_id)
         return app
 

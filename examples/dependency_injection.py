@@ -18,10 +18,10 @@ class EquipmentSetup:
     def __init__(self, bacnet: BacnetServiceProtocol) -> None:
         self._bacnet = bacnet
 
-    def create_equipment(self) -> tuple[VirtualDevice, VirtualDevice]:
+    async def create_equipment(self) -> tuple[VirtualDevice, VirtualDevice]:
         # IDs and MACs are assigned within the shared service's Lab.
-        a = self._bacnet.create_device(name="AHU-A", key="ahu/a")
-        b = self._bacnet.create_device(name="AHU-B", key="ahu/b", network=2001)
+        a = await self._bacnet.create_device_async(name="AHU-A", key="ahu/a")
+        b = await self._bacnet.create_device_async(name="AHU-B", key="ahu/b", network=2001)
         a.objects.analog_value("Temperature", 21.5, units="degreesCelsius")
         b.objects.analog_value("Temperature", 28.0, units="degreesCelsius")
         return a, b
@@ -34,7 +34,9 @@ class TemperatureReader:
 
     async def read(self, keys: tuple[str, ...]) -> dict[str, float]:
         if self._client is None:
-            self._client = self._bacnet.create_device(name="TemperatureReader", key="reader")
+            self._client = await self._bacnet.create_device_async(
+                name="TemperatureReader", key="reader"
+            )
         points = [self._bacnet.get_device(key).objects["Temperature"] for key in keys]
         values = await asyncio.gather(*(self._client.read_value(point) for point in points))
         return {key: float(value) for key, value in zip(keys, values, strict=True)}
@@ -46,7 +48,7 @@ async def run_application(
     reader: TemperatureReader,
 ) -> None:
     async with service:
-        equipment.create_equipment()
+        await equipment.create_equipment()
         temperatures = await reader.read(("ahu/a", "ahu/b"))
         devices = service.devices
         print("Shared UDP endpoint:", service.endpoint)

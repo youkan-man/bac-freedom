@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from concurrent.futures import CancelledError, Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import asdict, dataclass
 from ipaddress import IPv4Interface
+from math import isfinite
 from threading import Lock
 from typing import ParamSpec, Protocol, TypeVar, runtime_checkable
 
@@ -19,6 +21,7 @@ from BAC0.scripts.Lite import Lite
 from bacpypes3.apdu import IAmRequest
 from bacpypes3.app import Application
 
+from ._process import ProcessClient, track
 from ._worker import Worker, WorkerStopped
 from .device import VirtualDevice
 from .lab import Lab
@@ -68,6 +71,19 @@ class BacnetServiceProtocol(Protocol):
         key: str | None = None,
         vendor_id: int = 999,
         description: str = "",
+        timeout: float = 5.0,
+    ) -> VirtualDevice: ...
+
+    async def create_device_async(
+        self,
+        *,
+        device_id: int | None = None,
+        mac: int | str | bytes | None = None,
+        name: str | None = None,
+        network: int | None = None,
+        key: str | None = None,
+        vendor_id: int = 999,
+        description: str = "",
     ) -> VirtualDevice: ...
 
     def get_device(self, key_or_device_id: str | int) -> VirtualDevice: ...
@@ -91,6 +107,12 @@ class BacnetServiceProtocol(Protocol):
     ) -> _T: ...
 
 
+def _attach(settings, channel):
+    service = BacnetService(settings)
+    service._worker = ProcessClient(channel)
+    return service
+
+
 class BacnetService:
     """Thread-safe DI entry point. One running service owns one Lab and worker loop."""
 
@@ -100,9 +122,33 @@ class BacnetService:
         self._settings = settings if settings is not None else BacnetSettings()
         self._endpoint = f"{IPv4Interface(self._settings.ip).ip}:{self._settings.port}"
         self._lock = Lock()
-        self._worker: Worker | None = None
+        self._worker: Worker | ProcessClient | None = None
         self._starters = 0
         self._claimed = False
+        track(self)
+
+    def __reduce__(self):
+        worker = self._worker
+        if isinstance(worker, ProcessClient):
+            return _attach, (self.settings, worker.channel)
+        if worker is None or not worker.running:
+            return type(self), (self.settings,)
+        return _attach, (self.settings, worker.share(self))
+
+    def _prepare_fork(self):
+        worker = self._worker
+        if isinstance(worker, Worker) and worker.running:
+            worker.share(self)
+
+    def _after_fork(self):
+        self._lock = Lock()
+        worker = self._worker
+        if isinstance(worker, Worker):
+            worker.detach_after_fork()
+            if worker.gateway is not None:
+                self._worker = ProcessClient(worker.gateway.channel)
+            else:
+                self._worker = None
 
     @property
     def settings(self) -> BacnetSettings:
@@ -117,20 +163,26 @@ class BacnetService:
         """Snapshot captured on the worker, empty while stopped or stopping."""
         try:
             worker = self._active()
+            if isinstance(worker, ProcessClient):
+                return worker.lab.devices
             return worker.call(lambda: worker.lab.devices)
         except (WorkerStopped, CancelledError):
             return ()
 
     @property
     def is_running(self) -> bool:
-        with self._lock:
-            return self._worker is not None and self._worker.running
+        worker = self._worker
+        if isinstance(worker, ProcessClient):
+            return worker.alive()
+        return worker is not None and worker.running
 
-    def _active(self) -> Worker:
-        with self._lock:
-            if self._worker is None or not self._worker.running:
-                raise WorkerStopped()
-            return self._worker
+    def _active(self) -> Worker | ProcessClient:
+        # Never take the lifecycle lock on a request path. Capture one
+        # generation and let it recheck admission when enqueuing the request.
+        worker = self._worker
+        if worker is None or not worker.running:
+            raise WorkerStopped()
+        return worker
 
     def _begin_start(self) -> tuple[Worker, bool]:
         with self._lock:
@@ -164,6 +216,9 @@ class BacnetService:
             return False
 
     def _begin_close(self) -> Worker | None:
+        if isinstance(self._worker, ProcessClient):
+            self._worker.running = False
+            return None
         with self._lock:
             worker = self._worker
             if worker is not None and not worker.stopped.done():
@@ -189,6 +244,9 @@ class BacnetService:
             raise asyncio.CancelledError
 
     async def start(self) -> BacnetService:
+        if isinstance(self._worker, ProcessClient):
+            await asyncio.to_thread(self._worker.start)
+            return self
         while True:
             worker, starting = self._begin_start()
             if starting:
@@ -209,6 +267,9 @@ class BacnetService:
 
     def start_sync(self) -> BacnetService:
         """Start from a synchronous composition root without a caller event loop."""
+        if isinstance(self._worker, ProcessClient):
+            self._worker.start()
+            return self
         while True:
             worker, starting = self._begin_start()
             if starting:
@@ -259,10 +320,13 @@ class BacnetService:
         key: str | None = None,
         vendor_id: int = 999,
         description: str = "",
+        timeout: float = 5.0,
     ) -> VirtualDevice:
+        """Wait for a local registration, withdrawing it if the worker stalls."""
         worker = self._active()
-        return worker.call(
-            worker.lab.device,
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be a positive finite number")
+        request = worker.request_device(
             device_id=device_id,
             mac=mac,
             name=name,
@@ -271,6 +335,39 @@ class BacnetService:
             vendor_id=vendor_id,
             description=description,
         )
+        try:
+            return request.result(timeout=timeout)
+        except FutureTimeout:
+            if not request.cancel():
+                # The worker committed the result concurrently with expiry.
+                return request.result()
+            raise TimeoutError(
+                f"create_device timed out after {timeout}s waiting for the BACnet worker"
+            ) from None
+
+    async def create_device_async(
+        self,
+        *,
+        device_id: int | None = None,
+        mac: int | str | bytes | None = None,
+        name: str | None = None,
+        network: int | None = None,
+        key: str | None = None,
+        vendor_id: int = 999,
+        description: str = "",
+    ) -> VirtualDevice:
+        """Register a device without blocking the caller's event loop."""
+        worker = self._active()
+        request = worker.request_device(
+            device_id=device_id,
+            mac=mac,
+            name=name,
+            network=network,
+            key=key,
+            vendor_id=vendor_id,
+            description=description,
+        )
+        return await asyncio.wrap_future(request)
 
     def get_device(self, key_or_device_id: str | int) -> VirtualDevice:
         worker = self._active()
@@ -288,7 +385,10 @@ class BacnetService:
         if owner is worker:
             await worker.invoke(worker.lab.register_routes, app)
             return
-        networks = await worker.invoke(lambda: worker.lab.networks)
+        if isinstance(worker, ProcessClient):
+            networks = await asyncio.to_thread(lambda: worker.lab.networks)
+        else:
+            networks = await worker.invoke(lambda: worker.lab.networks)
         if isinstance(owner, Worker):
             await owner.invoke(register_app_routes, app, networks, self.endpoint)
         else:

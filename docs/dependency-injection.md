@@ -36,7 +36,7 @@ from bacfreedom import BacnetService, BacnetSettings
 
 async def run(service: BacnetService, catalog: DeviceCatalog) -> None:
     async with service:
-        device = service.create_device(name="AHU-A", key="ahu/a")
+        device = await service.create_device_async(name="AHU-A", key="ahu/a")
         device.objects.analog_value("Temperature", 21.5, units="degreesCelsius")
         print(catalog.device_id_for("ahu/a"))
 
@@ -86,6 +86,8 @@ with BacnetService() as service:
 
 `create_device()`、`device.objects` による登録と検索、`get_value()`、`set_value()`、`add_pulses()` は内部で専用ループへ処理を渡し、結果を返します。デバイス ID やオブジェクト番号の採番と登録は、1回の呼び出しの中で完了します。非同期コードでは、これまで通り `await reader.read_value(total)` や `await service.discover()` を使えます。
 
+非同期コードでのデバイス作成には `await service.create_device_async(key="meter")` を使います。呼び出し元のイベントループは作成中もほかの処理を進められます。同期の `service.create_device(key="meter", timeout=5.0)` は専用スレッドからの結果を既定で最大5秒待ちます。時間を超えると `TimeoutError` を返し、待機中の依頼を取り消します。すでに作成を始めていた場合は、専用スレッドで作成処理が戻ったときにそのデバイスを削除します。
+
 ### 呼び出し方を選ぶ
 
 | 用途 | 呼び出し例 | 結果 |
@@ -97,7 +99,7 @@ with BacnetService() as service:
 いずれも関数と引数を分けて渡します。非同期関数も専用ループ上で呼び出します。`result(timeout=...)` のタイムアウトは待機を打ち切ります。処理自体をキャンセルする場合は `pending.cancel()` を呼んでください。開始済みの書き込みは取り消せない場合があります。
 
 - ポイントは同じ BAC0／BACpypes3 オブジェクトです。別スレッドで `point.presentValue` を直接変更すると、サービスの制御を通りません。`device.set_value(point, value)` を使ってください。ネイティブ API を直接扱う処理は関数にまとめて `service.call()` または `service.invoke()` に渡せます。
-- 複数の同期操作を途中で他の呼び出しに割り込まれずに実行するには、短い同期関数にまとめて渡します。非同期処理は `await` の間に他の通信も進みます。専用スレッド内での長いブロッキング処理や、同じサービスの Future に対する `.result()` は避けてください。
+- 複数の同期操作を途中で他の呼び出しに割り込まれずに実行するには、短い同期関数にまとめて渡します。非同期処理は `await` の間に他の通信も進みます。専用スレッド内で同じサービスに同期関数を渡した場合は、その場で実行します。未完了の Future を専用スレッドが同期的に待って循環する場合は `RuntimeError` を返します。非同期関数には `await service.invoke(...)` を使ってください。
 - `device.write()`、`device.i_am()`、`device.discover()`、`device.disconnect()` は、呼び出し元にイベントループがあればそこで await できる Future を、同期スレッドでは `concurrent.futures.Future` を返します。
 - `device.cov(..., callback=...)` の通知は、登録時に実行中のイベントループがあればそのループで順番に届きます。登録したループを閉じる前に `device.cancel_cov(id)` を呼んでください。同期スレッドからの登録では専用ループがコールバックを実行するので、短時間で処理してください。
 - 外部の BAC0／BACpypes3 クライアントを使う場合、`await service.register_routes(client)` はそのクライアントのイベントループから呼びます。
@@ -106,6 +108,47 @@ with BacnetService() as service:
 
 ```bash
 python examples/threaded_service.py
+```
+
+## 別プロセスから同じサービスを利用する
+
+親プロセスで起動した `BacnetService` を子プロセスへ引数で渡します。標準ライブラリの `multiprocessing` と、外部パッケージの `multiprocess` に対応しています。以下は `spawn` を使用する例です。Python がマルチスレッド動作中の `fork` に警告を出すため、新規のコードでは `spawn` を推奨します。
+
+```python
+from multiprocessing import get_context
+
+from bacfreedom import BacnetService, BacnetServiceProtocol
+
+
+def simulate(service: BacnetServiceProtocol) -> None:
+    sensor = service.create_device(key="sensor", network=2001)
+    temperature = sensor.objects.analog_input("Room", 21.5)
+    sensor.set_value(temperature, 23.0)
+
+
+if __name__ == "__main__":
+    ctx = get_context("spawn")
+    with BacnetService() as service:
+        reader = service.create_device(key="reader")
+        child = ctx.Process(target=simulate, args=(service,))
+        child.start()
+        child.join()
+        if child.exitcode:
+            raise RuntimeError(f"child exited with code {child.exitcode}")
+        point = service.get_device("sensor").objects["Room"]
+        assert service.call(reader.read_value, point) == 23.0
+```
+
+- 起動した親が UDP ソケット、Lab、デバイス、ネイティブの BAC0／BACpypes3 オブジェクトを所有します。子からの操作はローカルの名前付きパイプで親の専用ループに渡します。プロセス間通信のために TCP／UDP ポートを追加する必要はありません。
+- 子にはサービスを渡し、既存のデバイスやポイントは `service.get_device(key).objects[name]` で取得します。子が受け取るのは親の実体を指す参照です。親のオブジェクトや asyncio タスクを直接プロセス間で受け渡すことはできません。値の更新には `set_value()`、`add_pulses()`、`write_value()` を使います。
+- 子の `await service.create_device_async(...)`、`await reader.read_value(point)`、`await service.discover()` も同じ親を利用します。COV コールバックは購読を登録した子プロセスで実行します。子を終了する前に `cancel_cov()` を呼んでください。
+- 子での `close()` はその子の利用を終了します。親を停止すると共有も終了します。親が再起動した場合は、新しいサービス参照を子に渡してください。独立した試験環境が必要な場合は、別のポートを指定して各プロセス内でサービスを作成します。
+- 同じアプリケーションの信頼できるプロセスだけで共有してください。プロセス間の引数と戻り値は Python の pickle を利用します。`call()`、`submit()`、`invoke()` には共有したデバイスのメソッドや、親からインポートできる関数を渡せます。
+
+[examples/process_service.py](../examples/process_service.py) は子プロセス2つから同じ積算計を更新し、それぞれが作成した機器の値を親で確認します。
+
+```bash
+python examples/process_service.py
 ```
 
 ## アプリケーション全体のリソースとして登録する
@@ -133,7 +176,7 @@ async def application() -> None:
     settings = BacnetSettings(ip="127.0.0.1/32", port=47808)
     async with provide_bacnet(settings) as bacnet:
         catalog = DeviceCatalog(bacnet)
-        bacnet.create_device(name="AHU-A", key="ahu/a")
+        await bacnet.create_device_async(name="AHU-A", key="ahu/a")
         print(catalog.device_id_for("ahu/a"))
 ```
 
@@ -167,7 +210,8 @@ fake.get_device.assert_called_once_with("ahu/a")
 |---|---|
 | `endpoint` | 共有する IPv4・UDP エンドポイント |
 | `devices` | 現在管理している仮想デバイスの一覧 |
-| `create_device(...)` | `Lab.device()` と同じ引数でデバイスを作成。ID・MAC は省略可能 |
+| `create_device(..., timeout=5.0)` | 同期でデバイスを作成。ID・MAC は省略可能 |
+| `await create_device_async(...)` | 非同期でデバイスを作成。`Lab.device()` と同じ引数 |
 | `get_device(key_or_device_id)` | キーまたは割当て済み ID で検索 |
 | `await remove_device(device)` | 対象のデバイスだけを終了・削除 |
 | `await register_routes(client)` | 外部 BAC0／BACpypes3 クライアントへ経路を登録 |

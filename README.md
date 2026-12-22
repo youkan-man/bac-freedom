@@ -155,13 +155,16 @@ class EquipmentSetup:
         return self._bacnet.create_device(name="AHU-A", key="ahu/a")
 ```
 
-同期スレッドからも `device.set_value(point, value)` などを直接呼べます。通信結果を後で受け取る場合は `pending = service.submit(reader.read_value, point)` で依頼し、`pending.result(timeout=3)` で取得します。非同期コードでは `await reader.read_value(point)` を使えます。
+デバイス作成は同期スレッドで `service.create_device(key="ahu/a")`、非同期コードで `await service.create_device_async(key="ahu/a")` を使えます。同期スレッドからも `device.set_value(point, value)` などを直接呼べます。通信結果を後で受け取る場合は `pending = service.submit(reader.read_value, point)` で依頼し、`pending.result(timeout=3)` で取得します。非同期コードでは `await reader.read_value(point)` を使えます。
 
-[依存性注入の例](examples/dependency_injection.py) と [4スレッドから積算する例](examples/threaded_service.py) を実行できます。
+`multiprocessing`／`multiprocess` では、親で起動したサービスを子プロセスへ渡します。子から `create_device()` を呼んでも、UDP 入口とデバイスの管理は親に集約されます。[プロセス間で共有する方法](docs/dependency-injection.md#別プロセスから同じサービスを利用する) を参照してください。
+
+[依存性注入の例](examples/dependency_injection.py)、[4スレッドでの積算](examples/threaded_service.py)、[2プロセスでの積算](examples/process_service.py) を実行できます。
 
 ```bash
 python examples/dependency_injection.py
 python examples/threaded_service.py
+python examples/process_service.py
 ```
 
 アプリケーション単位のリソース管理、コンテナ向けのプロバイダー、モックへの差替えは [依存性注入のガイド](docs/dependency-injection.md) を参照してください。

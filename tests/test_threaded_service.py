@@ -1,6 +1,7 @@
 """Exercise the public DI boundary from threads and unrelated asyncio loops."""
 
 import asyncio
+import socket
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 
@@ -223,3 +224,159 @@ async def test_cancelling_caller_is_isolated_and_close_drains_active_work(udp_po
     assert not worker.is_alive()
     with pytest.raises(RuntimeError):
         service.submit(service.create_device)
+
+
+def test_request_paths_do_not_take_the_lifecycle_lock(udp_port, monkeypatch):
+    with BacnetService(BacnetSettings(port=udp_port)) as service, ThreadPoolExecutor(1) as pool:
+
+        def exercise():
+            assert service.is_running
+            device = service.create_device(key="test")
+            assert service.get_device("test") is device
+            assert service.devices == (device,)
+            point = device.objects.accumulator("Total")
+            assert device.add_pulses(point) == 1
+            assert service.submit(device.get_value, point).result(timeout=1) == 1
+            return device
+
+        def forbidden():
+            raise AssertionError("a normal request must not consult the startup future")
+
+        with monkeypatch.context() as patch, service._lock:
+            patch.setattr(service._worker.ready, "done", forbidden)
+            device = pool.submit(exercise).result(timeout=2)
+        assert service.devices == (device,)
+
+
+def test_nested_device_creation_on_worker_does_not_wait_on_its_own_queue(udp_port):
+    with BacnetService(BacnetSettings(port=udp_port)) as service:
+
+        def nested():
+            first = service.create_device(key="direct")
+            second = service.submit(service.create_device, key="submitted").result(timeout=1)
+            with pytest.raises(RuntimeError, match="cyclic"):
+                service.submit(service.create_device_async, key="cycle").result(timeout=1)
+            return first, second
+
+        expected = service.submit(nested).result(timeout=2)
+        assert service.devices == expected
+
+
+def test_mutual_worker_wait_is_detected_and_workers_remain_usable(udp_port):
+    with BacnetService(BacnetSettings(port=udp_port)) as a:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with BacnetService(BacnetSettings(port=port)) as b:
+            ready = threading.Barrier(2, timeout=2)
+
+            def create_on(other):
+                ready.wait()
+                return other.create_device(key="peer", timeout=2)
+
+            futures = [a.submit(create_on, b), b.submit(create_on, a)]
+            errors = [f.exception(timeout=3) for f in futures]
+            assert any(isinstance(e, RuntimeError) and "cyclic" in str(e) for e in errors)
+            assert all(e is None or "cyclic" in str(e) for e in errors)
+            assert len(a.devices) + len(b.devices) == errors.count(None)
+            assert a.call(b.create_device, key="another") is b.get_device("another")
+
+
+@pytest.mark.parametrize("in_progress", [False, True])
+def test_timed_out_creation_does_not_leave_a_device(udp_port, monkeypatch, in_progress):
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        entered.set()
+        assert release.wait(3)
+
+    with BacnetService(BacnetSettings(port=udp_port)) as service:
+        lab = service._worker.lab
+        original = lab.device
+        removed = threading.Event()
+        remove = lab.remove_device
+
+        async def check_removed(device):
+            try:
+                await remove(device)
+            finally:
+                removed.set()
+
+        monkeypatch.setattr(lab, "remove_device", check_removed)
+
+        def paused(**options):
+            created = original(**options)
+            hold()
+            return created
+
+        if in_progress:
+            monkeypatch.setattr(lab, "device", paused)
+        else:
+            service.submit(hold)
+            assert entered.wait(1)
+        try:
+            with pytest.raises(TimeoutError, match="create_device"):
+                service.create_device(key="expired", timeout=0.1)
+            assert entered.is_set()
+        finally:
+            release.set()
+        monkeypatch.setattr(lab, "device", original)
+        if in_progress:
+            assert removed.wait(2)
+        assert service.devices == ()
+        assert service.create_device(key="expired").Boid == 1
+
+
+@deadline(5)
+async def test_async_creation_keeps_caller_loop_free_and_propagates_cancellation(udp_port):
+    entered, release = threading.Event(), threading.Event()
+
+    def wait_for_caller():
+        entered.set()
+        assert release.wait(3)
+
+    async with BacnetService(BacnetSettings(port=udp_port)) as service:
+        blocker = service.submit(wait_for_caller)
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            cancelled = asyncio.create_task(service.create_device_async(key="cancelled"))
+            created = asyncio.create_task(service.create_device_async(key="ok"))
+            await asyncio.sleep(0)
+            assert not created.done()
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+        finally:
+            release.set()
+        await asyncio.wrap_future(blocker)
+        device = await created
+        assert device is service.get_device("ok") and service.devices == (device,)
+        assert device.Boid == 1
+
+
+def test_stop_during_enqueue_cannot_strand_a_request_or_replay_it_on_restart(udp_port, monkeypatch):
+    service = BacnetService(BacnetSettings(port=udp_port))
+    entered, resume = threading.Event(), threading.Event()
+    with service, ThreadPoolExecutor(1) as pool:
+        worker = service._worker
+        loop = worker._loop
+        schedule = loop.call_soon_threadsafe
+
+        def paused(callback, *args, **kwargs):
+            if callback == worker._dispatch:
+                entered.set()
+                assert resume.wait(3)
+            return schedule(callback, *args, **kwargs)
+
+        monkeypatch.setattr(loop, "call_soon_threadsafe", paused)
+        pending = pool.submit(service.create_device, key="stale")
+        try:
+            assert entered.wait(1)
+            service.close()
+            service.start_sync()
+        finally:
+            resume.set()
+        with pytest.raises(RuntimeError, match="not running"):
+            pending.result(timeout=2)
+        assert service.devices == ()
+        assert service.create_device(key="stale").Boid == 1
