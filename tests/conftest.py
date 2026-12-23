@@ -88,9 +88,16 @@ def decode_i_am(packet):
     return identifier & 0x3FFFFF, source
 
 
-async def wire_discover(endpoint, network, *, timeout=0.18):
-    """Send standard directed Who-Is and record actual UDP and BACnet sources."""
-    npdu = b"\x01\x20" + network.to_bytes(2, "big") + b"\x00\xff\x10\x08"
+async def wire_discover(endpoint, network=None, *, limits=None, timeout=0.18):
+    """Send Who-Is, optionally with a DNET, and record the actual UDP and BACnet sources."""
+    header = (
+        b"\x01\x00" if network is None else b"\x01\x20" + network.to_bytes(2, "big") + b"\x00\xff"
+    )
+    npdu = header + b"\x10\x08"
+    if limits is not None:
+        for tag, value in enumerate(limits):
+            length = max(1, (value.bit_length() + 7) // 8)
+            npdu += bytes([(tag << 4) | 8 | length]) + value.to_bytes(length, "big")
     packet = b"\x81\x0a" + (4 + len(npdu)).to_bytes(2, "big") + npdu
     host, port = endpoint.rsplit(":", 1)
     loop = asyncio.get_running_loop()
@@ -115,6 +122,7 @@ async def wire_discover(endpoint, network, *, timeout=0.18):
             decoded = decode_i_am(response)
             if decoded is not None:
                 device_id, routed_source = decoded
+                assert device_id not in replies, f"duplicate I-Am for device {device_id}"
                 replies[device_id] = (udp_source, routed_source)
         return replies
     finally:

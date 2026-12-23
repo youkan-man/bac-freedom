@@ -13,6 +13,27 @@ from bacfreedom import Lab
 pytestmark = pytest.mark.asyncio
 
 
+@deadline(4)
+async def test_shared_ip_who_is_preserves_device_limits_and_network_scope(udp_port):
+    async with Lab(port=udp_port, router_device_id=9000, ip_network=42) as lab:
+        first = lab.device(device_id=1001, mac=1, network=2000)
+        lab.device(device_id=1002, mac=1, network=2001)
+        endpoint = ("127.0.0.1", udp_port)
+        expected = {
+            9000: (endpoint, None),
+            1001: (endpoint, (2000, b"\x01")),
+            1002: (endpoint, (2001, b"\x01")),
+        }
+        assert await wire_discover(lab.endpoint) == expected
+        assert await wire_discover(lab.endpoint, 65535) == expected
+        assert await wire_discover(lab.endpoint, 2001) == {1002: expected[1002]}
+        assert await wire_discover(lab.endpoint, limits=(1001, 1001)) == {1001: expected[1001]}
+        assert await wire_discover(lab.endpoint, limits=(9000, 9000)) == {9000: expected[9000]}
+        await first.aclose()
+        del expected[1001]
+        assert await wire_discover(lab.endpoint) == expected
+
+
 async def test_same_udp_endpoint_has_distinct_routed_sources(udp_port):
     async with Lab(port=udp_port) as lab:
         first = lab.device(device_id=1001, mac=1, name="AHU-1")

@@ -61,6 +61,8 @@ python examples/dependency_injection.py
 
 サービスはアプリケーション全体で共有し、[ObjectFactory](configuration.md#オブジェクトの登録) はデバイスごとの `device.objects` を使います。機器ごとにポイントを定義する関数には、その機器の `device.objects` だけを渡せます。
 
+外部クライアントには、サービスの稼働中に各デバイスが独立した Device として応答します。ポイントの公開操作は不要です。共有 IP を指定する場合は `await discover_devices(client, service.endpoint)` で各デバイスの I-Am を取得できます。IP を指定せず自動探索する場合は [ブロードキャスト受信の設定](../README.md#クライアントに共有-ip-を指定せず自動探索する) を確認してください。
+
 3台の Device ID と MAC は自動割当てです。読出しは各デバイスの BACnet アドレスを通る実際の要求応答で行います。結果と割当てられた ID を出力し、コンテキスト終了時に全デバイスが閉じたことも確認します。
 
 ## 複数のスレッドから呼び出す

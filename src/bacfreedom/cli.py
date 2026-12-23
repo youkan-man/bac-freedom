@@ -26,6 +26,7 @@ _LAB_DEFAULTS = {
     "network": 2000,
     "ip_network": 1,
     "router_device_id": 4194302,
+    "receive_broadcast": False,
 }
 _DEVICE_FIELDS = {"device_id", "mac", "name", "key", "network", "objects"}
 
@@ -100,6 +101,8 @@ def validate_config(raw: Any) -> dict[str, Any]:
         raise ConfigurationError("lab.ip: use a specific unicast IPv4 address")
     lab["ip"] = str(interface)
     lab["port"] = _integer(lab["port"], "lab.port", 1, 65535)
+    if not isinstance(lab["receive_broadcast"], bool):
+        raise ConfigurationError("lab.receive_broadcast: boolean required")
     for field in ("network", "ip_network"):
         _integer(lab[field], f"lab.{field}", 1, 65534)
         validate_network(lab[field])

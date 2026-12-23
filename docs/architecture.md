@@ -37,7 +37,11 @@ Device instance をルーティング用の独自宛先として扱わないの�
 
 ## 探索と経路の登録
 
-ルーターの IP へ送るユニキャスト Who-Is は、ルーター自身の Device object を探索します。配下のデバイスは対象ネットワークへの `RemoteBroadcast`、またはグローバル Who-Is で探索します。ローカル試験では `lab.register_routes(client)` を呼び、明示的に共有入口への経路を与えられます。
+共有 IP で直接受けた Who-Is と、IP 側から届いたローカル Who-Is は、ルーターが各仮想ネットワークへ1回ずつ転送します。元の送信元と Device instance の範囲を維持し、各 Application が I-Am を返します。転送先に IP 側を含めません。宛先ネットワークを指定した Who-Is とグローバル Who-Is は BACpypes3 の既存のルーティングで処理し、再転送を防ぎます。ReadProperty の宛先は変更しません。
+
+`discover_devices(client, endpoint)` は共有入口に Who-Is-Router-To-Network を送り、得られたネットワークごとに `RemoteBroadcast` で Who-Is を送信します。受信した各 I-Am は送信元ネットワークで振り分けます。BACpypes3 が複数の探索に同じ応答を渡した場合も一覧には1回だけ入ります。指定 IP の応答だけを採用するクライアントでも、この2段階の探索を利用できます。
+
+ルーターと仮想デバイスは別々の Device object を持ちます。ポイントの一覧と値は I-Am の送信元アドレスと Device instance を使って読みます。共有 IP に直接 ReadProperty を送るとルーターが応答します。
 
 BACpypes3 の `route_aware` はプロセス全体に影響する設定です。本ツールは実行中にこの設定を切り替えず、クライアントのルーター情報へ経路を登録します。そのため、既存のアドレス辞書や未完了要求を、設定変更によって別のハッシュ値で参照する問題を避けられます。
 

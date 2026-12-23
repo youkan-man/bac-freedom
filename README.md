@@ -57,7 +57,7 @@ bac-freedom serve examples/lab.json --duration 5
 python examples/client.py
 ```
 
-このクライアントは `127.0.0.1:47809` を使用します。試験対象の仮想デバイス3台が共有する入口は、すべて `127.0.0.1:47808` です。クライアントも同じプロセス内の仮想ノードにすると、追加の UDP ポートを使わずに試験できます。
+このクライアントは `127.0.0.1:47809` を使用します。共有入口 `127.0.0.1:47808` から経路を取得し、3台のデバイスごとにポイント名と値を表示します。クライアントも同じプロセス内の仮想ノードにすると、追加の UDP ポートを使わずに試験できます。
 
 ```bash
 python examples/shared_devices.py
@@ -344,20 +344,46 @@ bac-freedom serve examples/auto_ids.json --duration 5
 
 ## 外部クライアントからのアクセス
 
-外部クライアントは、共有 UDP 入口をルーターとして認識し、`2000:1` などの BACnet アドレスにアクセスします。同じプロセス内で通常の BAC0 クライアントを使う場合は、経路を登録できます。
+### 共有 IP を指定して探索する
+
+共有 IP に通常の Who-Is を送ると、ルーター（既定 ID `4194302`）と範囲内の仮想デバイスが個別に I-Am を返します。`device.objects` で登録したポイントは各仮想デバイスの `objectList` に入ります。クライアントで `2000:1` などの応答元を開いてください。ルーターの一覧にはルーター自身とネットワークポートが表示されます。
+
+BACpypes3 の `who_is(address=IPv4Address(...))` は指定 IP と一致する1台だけを返します。外部の BAC0 または BACpypes3 クライアントでは、次のように `discover_devices` を使うと、共有 IP とポートから経路を自動取得して配下のデバイスを列挙できます。仮想ネットワーク番号の事前登録は不要です。
 
 ```python
-await lab.register_routes(client)
-value = await client.read("2000:1 analogValue 1 presentValue")
+from bacfreedom import discover_devices
+
+app = client.this_application.app  # BACpypes3 の Application を使う場合は app = client
+for iam in await discover_devices(client, "127.0.0.1:47808"):
+    objects = await app.read_object_list(iam.pduSource, iam.iAmDeviceIdentifier)
+    print(iam.iAmDeviceIdentifier, iam.pduSource, objects)
 ```
 
-`client` は BAC0 インスタンスまたは BACpypes3 `Application` です。別プロセスからの設定は [examples/client.py](examples/client.py) にあります。
+別プロセスで実行できる [examples/client.py](examples/client.py) は `--endpoint` で共有入口、`--ip` と `--port` でクライアント側のアドレスを指定できます。同じプロセスでは引き続き `await lab.register_routes(client)` または `await service.register_routes(client)` も使えます。
 
-共有モードでは、`/24` などのプレフィックスを指定しても、設定した IPv4 アドレスと UDP ポートだけで待ち受けます。IP ブロードキャスト宛ての受信用ソケットは追加しません。
+### クライアントに共有 IP を指定せず自動探索する
 
-配下のデバイスを探索するには、外部クライアントに共有入口への経路を登録し、対象の仮想ネットワークに Who-Is を送ります。共有入口へ BACnet のグローバル Who-Is を直接送る方法も使えます。`127.0.0.1:47808` に対する単純なユニキャスト Who-Is はルーター自身を対象とします。ルーターの Device instance の既定値は `4194302` です。
+既定では指定 IP だけにバインドします。Linux ではこの状態で IP ブロードキャスト宛ての Who-Is が届かず、ルーターも探索できません。自動探索を受けたい場合はサービス側で `receive_broadcast=True` を指定します。以下は Linux のループバックで `127.255.255.255:47808` 宛ての探索を受ける例です。
 
-初期値はループバックの `127.0.0.1/32` です。同じ PC 内の試験に使えます。別の PC から接続する場合は、実際にホストへ割り当てられているインターフェースの IPv4 アドレスとプレフィックスを指定し、そのネットワークのクライアントから接続してください。
+```python
+from bacfreedom import BacnetService, BacnetSettings
+
+settings = BacnetSettings(ip="127.0.0.1/8", port=47808, receive_broadcast=True)
+with BacnetService(settings) as service:
+    device = service.create_device(name="Meter")
+    device.objects.accumulator("Pulses", 17)
+    input("探索できたら Enter で終了します ")
+```
+
+上のサービスを起動したまま、同じ PC の別ターミナルで次のコマンドを実行します。共有 IP を指定せず、ルーターと `Meter`、その配下の `Pulses` を確認できます。
+
+```bash
+python examples/client.py --broadcast
+```
+
+- 別の PC から使う場合は、サービス側の `ip` を試験用 LAN の実際の IPv4 アドレスとプレフィックスに変更してください。ループバックは同じ PC 内だけで使えます。
+- クライアントは同一サブネットのブロードキャスト宛てに、サービスの UDP ポートへ Who-Is を送ります。同じ PC でこのポートをクライアントも占有する場合は、クライアントの送信元ポートを分けるか、別の PC を使います。
+- Linux で有効にすると1本のソケットで `0.0.0.0:ポート` を占有し、宛先を確認して設定 IP と対応するブロードキャストを受け取ります。`.255` 用の追加ソケットは作りません。OS ごとの動作は [設定と API](docs/configuration.md#lab) を参照してください。
 
 ## 識別と対応範囲
 

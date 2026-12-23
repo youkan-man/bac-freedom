@@ -40,6 +40,7 @@ class BacnetSettings:
     network: int = 2000
     ip_network: int = 1
     router_device_id: int = 4194302
+    receive_broadcast: bool = False
 
     def __post_init__(self) -> None:
         # Lab construction validates the same options as the module API.  It

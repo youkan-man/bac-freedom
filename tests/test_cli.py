@@ -56,6 +56,7 @@ def test_factory_example_resolves_fixed_and_automatic_instances_before_startup()
         (("lab", "ip"), "224.0.0.1/32"),
         (("lab", "ip"), "192.168.1.255/24"),
         (("lab", "port"), True),
+        (("lab", "receive_broadcast"), "false"),
         (("lab", "network"), 65535),
         (("lab", "ip_network"), 2000),
         (("devices", 0, "name"), "NetworkPort-1"),

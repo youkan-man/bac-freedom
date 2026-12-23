@@ -1,6 +1,7 @@
 """BAC0 test devices sharing one physical BACnet/IP endpoint."""
 
 from .device import VirtualDevice
+from .discovery import discover_devices
 from .factory import ObjectFactory
 from .identity import DeviceIdentity
 from .lab import Lab
@@ -17,6 +18,7 @@ __all__ = [
     "Lab",
     "ObjectFactory",
     "VirtualDevice",
+    "discover_devices",
     "install_patch",
     "is_patched",
     "uninstall_patch",

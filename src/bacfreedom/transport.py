@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+import sys
 import uuid
 from functools import partial
 from typing import Any
@@ -17,6 +18,7 @@ from typing import Any
 from bacpypes3.apdu import (
     ConfirmedRequestPDU,
     UnconfirmedRequestPDU,
+    WhoIsRequest,
     WritePropertyMultipleError,
     WritePropertyMultipleRequest,
     WritePropertyRequest,
@@ -29,12 +31,14 @@ from bacpypes3.ipv4.bvll import BVLLCodec
 from bacpypes3.ipv4.service import BIPNormal, UDPMultiplexer
 from bacpypes3.local.device import DeviceObject
 from bacpypes3.local.networkport import NetworkPortObject
+from bacpypes3.npdu import NPDU
 from bacpypes3.object import AccumulatorObject, Object
 from bacpypes3.pdu import PDU, Address, IPv4Address, LocalBroadcast, LocalStation, RemoteStation
 from bacpypes3.primitivedata import ObjectIdentifier, ObjectType, Unsigned
 from bacpypes3.service.device import WHO_HAS_TIMEOUT, WHO_IS_TIMEOUT
 from bacpypes3.vlan import VirtualNetwork
 
+from ._broadcast import BroadcastTransport
 from ._worker import Worker, on_worker, scheduled
 
 
@@ -338,6 +342,28 @@ class _ManagedApplication(Application):
             await asyncio.gather(*tuple(self._owned_tasks), return_exceptions=True)
 
 
+class _RouterApplication(_ManagedApplication):
+    async def do_WhoIsRequest(self, apdu: WhoIsRequest) -> None:
+        # BACpypes validates the limits and answers for the router itself.
+        await super().do_WhoIsRequest(apdu)
+        if not isinstance(apdu.pduSource, IPv4Address) or not isinstance(
+            apdu.pduDestination, (IPv4Address, LocalBroadcast)
+        ):
+            # Routed/global requests already follow the normal network layer.
+            return
+
+        # A client addressing only the shared IP doesn't know our DNETs yet.
+        # Deliver the same Who-Is on the final leg of each virtual network.
+        # Its routed source lets each device reply directly to the UDP client.
+        ingress = self.nsap.local_adapter
+        request = NPDU(apdu.encode().encode(), destination=LocalBroadcast())
+        request.npduSADR = RemoteStation(ingress.adapterNet, apdu.pduSource.addrAddr)
+        request.pduNetworkPriority = apdu.pduNetworkPriority
+        for adapter in self.nsap.adapters.values():
+            if adapter is not ingress:
+                await adapter.process_npdu(request)
+
+
 class _DatagramProtocol(asyncio.DatagramProtocol):
     def __init__(self, server: _ExclusiveDatagramServer) -> None:
         self.server = server
@@ -354,11 +380,12 @@ class _DatagramProtocol(asyncio.DatagramProtocol):
 class _ExclusiveDatagramServer(Server[PDU]):
     """Fail-fast UDP binding, without SO_REUSEPORT or retrying bind loops."""
 
-    def __init__(self, address: IPv4Address) -> None:
+    def __init__(self, address: IPv4Address, receive_broadcast: bool) -> None:
         super().__init__()
         self.address = address
+        self.receive_broadcast = receive_broadcast
         self.socket: socket.socket | None = None
-        self.local_transport: asyncio.DatagramTransport | None = None
+        self.local_transport: asyncio.DatagramTransport | BroadcastTransport | None = None
         self.tasks: set[asyncio.Task] = set()
         self.closed = False
 
@@ -371,6 +398,12 @@ class _ExclusiveDatagramServer(Server[PDU]):
             # Outbound broadcasts use the same socket as unicast traffic.
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             sock.setblocking(False)
+            # Winsock delivers broadcasts to a socket bound to the interface.
+            if self.receive_broadcast and sys.platform != "win32":
+                self.local_transport = BroadcastTransport(
+                    sock, self.address, _DatagramProtocol(self)
+                )
+                return
             sock.bind(self.address.addrTuple)
             self.local_transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
                 lambda: _DatagramProtocol(self), sock=sock
@@ -420,11 +453,11 @@ class _ExclusiveDatagramServer(Server[PDU]):
 
 
 class _ExclusiveLinkLayer(BIPNormal):
-    def __init__(self, address: IPv4Address) -> None:
+    def __init__(self, address: IPv4Address, receive_broadcast: bool) -> None:
         super().__init__()
         self.codec = BVLLCodec()
         self.multiplexer = UDPMultiplexer()
-        self.server = _ExclusiveDatagramServer(address)
+        self.server = _ExclusiveDatagramServer(address, receive_broadcast)
         bind(self, self.codec, self.multiplexer.annexJ)
         bind(self.multiplexer, self.server)
 
@@ -520,10 +553,14 @@ class SharedTransport:
         network: int = 2000,
         ip_network: int = 1,
         router_device_id: int = 4194302,
+        receive_broadcast: bool = False,
     ) -> None:
         interface = ipaddress.IPv4Interface(ip)
         if interface.ip.is_unspecified or interface.ip.is_multicast:
             raise ValueError("ip must identify one local unicast IPv4 interface")
+        if not isinstance(receive_broadcast, bool):
+            raise ValueError("receive_broadcast must be a boolean")
+        self.receive_broadcast = receive_broadcast
         self.network = _integer(network, 1, 65534, "network")
         self.ip_network = _integer(ip_network, 1, 65534, "ip_network")
         if network == ip_network:
@@ -564,10 +601,10 @@ class SharedTransport:
                 return self
             self._loop = asyncio.get_running_loop()
             self._closing = False
-            self._link = _ExclusiveLinkLayer(self.address)
+            self._link = _ExclusiveLinkLayer(self.address, self.receive_broadcast)
             try:
                 await self._link.server.start()
-                self.app = _ManagedApplication.from_object_list(
+                self.app = _RouterApplication.from_object_list(
                     [
                         DeviceObject(
                             objectIdentifier=("device", self.router_device_id),

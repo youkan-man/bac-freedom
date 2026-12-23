@@ -5,9 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
-from bacpypes3.pdu import RemoteBroadcast
-
 from .device import VirtualDevice
+from .discovery import _discover_networks
 from .identity import (
     DeviceIdentity,
     allocate_device_id,
@@ -31,6 +30,7 @@ class Lab:
         network=2000,
         ip_network=1,
         router_device_id=4194302,
+        receive_broadcast=False,
     ):
         self._worker: Worker | None = None
         self._transport = SharedTransport(
@@ -39,6 +39,7 @@ class Lab:
             network=network,
             ip_network=ip_network,
             router_device_id=router_device_id,
+            receive_broadcast=receive_broadcast,
         )
         self.network = validate_network(network)
         self.ip_network = validate_network(ip_network)
@@ -170,13 +171,7 @@ class Lab:
     async def discover(self, timeout=0.3):
         """Issue real Who-Is requests from the router to every virtual network."""
         self._ensure_open()
-        groups = await asyncio.gather(
-            *(
-                self.app.who_is(address=RemoteBroadcast(network), timeout=timeout)
-                for network in self.networks
-            )
-        )
-        return [iam for group in groups for iam in group]
+        return await _discover_networks(self.app, self.networks, timeout)
 
     async def remove_device(self, device):
         self._check_loop()
