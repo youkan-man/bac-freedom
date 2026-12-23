@@ -212,5 +212,5 @@ async def test_invalid_meter_settings_fail_before_registration(udp_port, invalid
     async with Lab(port=udp_port) as lab:
         device = lab.device()
         with pytest.raises(ValueError, match=r"objects\[1\]"):
-            device.objects.create_many(batch)
+            device.objects.create_many(batch, strict=True)
         assert device.objects.accumulator("First").objectIdentifier[1] == 1

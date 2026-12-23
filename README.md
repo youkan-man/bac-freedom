@@ -139,6 +139,36 @@ bac-freedom serve examples/object_factory.json --duration 5
 
 全メソッドと標準クラスを直接指定する方法は [オブジェクトの登録](docs/configuration.md#オブジェクトの登録) を参照してください。
 
+### ポイントを一括作成して値の変更を受け取る
+
+`device.objects.many()` と `create_many()` は同じメソッドです。表から渡した余分な列や、その種類には使えないオプションを無視します。初期値の省略や不正な値には、種類に合う既定値を使います。型や名前の指定と、登録先での一意性は引き続き必要です。すべての項目を検証する場合は `strict=True` を指定してください。
+
+```python
+from bacfreedom import BacnetService
+
+
+def changed(point, old, new):
+    print(point.objectName, old, "→", new)
+
+
+with BacnetService() as service:
+    device = service.create_device(name="Meter")
+    room, count = device.objects.many(
+        [
+            {"type": "analog-value", "name": "Room", "units": "degreesCelsius"},
+            {"type": "accumulator", "name": "Pulses", "states": 3},
+        ]
+    )
+    tokens = [device.on_change(p, changed) for p in (room, count)]
+    device.set_value(room, 21.5)
+    device.add_pulses(count, 17)
+    input("外部クライアントから Room を変更できます。Enter で終了 ")
+    for token in tokens:
+        device.cancel_change(token)
+```
+
+外部クライアントからの書き込みも含め、実際の `presentValue` が変わったときに順番に通知します。登録直後や同じ値の再設定では呼び出しません。[コールバックの実行と解除](docs/configuration.md#値変更のコールバック) も参照してください。
+
 ## Python の依存性注入で使う
 
 `BacnetService` をアプリケーションの組立て箇所で1つ作り、利用側のコンストラクタには `BacnetServiceProtocol` として渡せます。所有者が `with service` または `async with service` で起動すると、専用スレッドで BACnet 通信を処理します。複数の同期スレッドや別々の asyncio イベントループから、同じサービスと仮想デバイスを使えます。
@@ -369,6 +399,8 @@ for iam in await discover_devices(client, "127.0.0.1:47808"):
 
 ### クライアントに共有 IP を指定せず自動探索する
 
+[BACnet Workbench Client 0.5.2](https://github.com/youkan-man/app-bacnet-client/releases/tag/v0.5.2) 以降で同じ PC の既定の BacFreedom を探すには、「機器を探す」→「通信設定」→「同じPCで試す」→「適用して探索」を選びます。接続先の事前登録は不要です。クライアントは `127.0.0.1/32:47809` で通信し、通常のブロードキャストに加え `127.0.0.1:47808` にも Who-Is を送ります。
+
 サービス、`Lab`、CLI は既定でブロードキャスト受信が有効です。以下は Linux のループバックで `127.255.255.255:47808` 宛ての探索を受ける例です。受信を無効にする設定は `BacnetSettings(receive_broadcast=False)`、JSON では `lab.receive_broadcast` に `false` を指定します。
 
 ```python
@@ -389,7 +421,7 @@ python examples/client.py --broadcast
 
 - 別の PC から使う場合は、サービス側の `ip` を試験用 LAN の実際の IPv4 アドレスとプレフィックスに変更してください。ループバックは同じ PC 内だけで使えます。
 - クライアントは同一サブネットのブロードキャスト宛てに、サービスの UDP ポートへ Who-Is を送ります。同じ PC でこのポートをクライアントも占有する場合は、クライアントの送信元ポートを分けるか、別の PC を使います。
-- Workbench の新規設定ではブロードキャスト探索が有効です。保存済みの設定は引き継がれます。送信元と探索先でポートが違う場合は、上記の共有 IP 指定で探索してください。
+- Workbench の新規設定ではブロードキャスト探索が有効です。保存済みの設定は引き継がれます。BacFreedom 側の UDP ポートを 47808 から変更した場合は、上記の共有 IP 指定でポートも指定できます。
 - Linux で有効にすると1本のソケットで `0.0.0.0:ポート` を占有し、宛先を確認して設定 IP と対応するブロードキャストを受け取ります。`.255` 用の追加ソケットは作りません。OS ごとの動作は [設定と API](docs/configuration.md#lab) を参照してください。
 
 ## 識別と対応範囲

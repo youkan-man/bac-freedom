@@ -17,6 +17,7 @@ from bacpypes3.local.multistate import (
 from bacpypes3.object import AccumulatorObject, DeviceObject, NetworkPortObject, Object
 from bacpypes3.primitivedata import ObjectIdentifier, ObjectType
 
+from ._changes import ChangeCallback
 from ._worker import on_worker
 from .device import VirtualDevice
 from .objects import (
@@ -61,6 +62,14 @@ class ObjectFactory:
         """Register an existing native instance without replacing it."""
         return self._device.add_object(obj, writable=writable)
 
+    def on_change(
+        self, point: Object | str | tuple[str | int, int], callback: ChangeCallback
+    ) -> int:
+        return self._device.on_change(point, callback)
+
+    def cancel_change(self, identifier: int) -> None:
+        self._device.cancel_change(identifier)
+
     @on_worker
     def create(
         self,
@@ -99,17 +108,23 @@ class ObjectFactory:
         obj = cls(objectIdentifier=(cls.objectType, instance), objectName=name, **properties)
         return self.add(obj, writable=writable)
 
-    def _resolve(self, definitions: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    def _resolve(
+        self, definitions: Iterable[Mapping[str, Any]], *, strict: bool = True
+    ) -> list[dict[str, Any]]:
         self._device._ensure_open()
         app = self._device.app
-        return resolve_objects(definitions, names=app.objectName, identifiers=app.objectIdentifier)
+        return resolve_objects(
+            definitions, names=app.objectName, identifiers=app.objectIdentifier, strict=strict
+        )
 
     @on_worker
-    def create_many(self, definitions: Iterable[Mapping[str, Any]]) -> tuple[Object, ...]:
-        """Apply reusable CLI-style definitions in order. Roll back this batch on failure."""
+    def create_many(
+        self, definitions: Iterable[Mapping[str, Any]], *, strict: bool = False
+    ) -> tuple[Object, ...]:
+        """Ignore irrelevant columns and default missing values. Identities stay mandatory."""
         if isinstance(definitions, (Mapping, str, bytes)):
             raise TypeError("create_many expects a sequence of object definitions")
-        specs = self._resolve(definitions)
+        specs = self._resolve(definitions, strict=strict)
         objects = tuple(build_point(spec) for spec in specs)
         try:
             for obj, spec in zip(objects, specs, strict=True):
@@ -122,6 +137,8 @@ class ObjectFactory:
                     app.delete_object(obj)
             raise
         return objects
+
+    many = create_many
 
     @on_worker
     def _point(

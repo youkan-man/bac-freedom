@@ -113,6 +113,51 @@ def _meter_prescale(value: Any, location: str) -> dict[str, int]:
     return {key: int(number) for key, number in value.items()}
 
 
+def _batch_point(raw: Mapping[str, Any], location: str) -> dict[str, Any]:
+    """Allow mixed spreadsheet columns without weakening the CLI or single-point API."""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{location}: object definition required")
+    kind = raw.get("type")
+    if not isinstance(kind, str) or kind not in _CLASSES:
+        raise ValueError(f"{location}.type: unsupported object type {kind!r}")
+    spec = {key: raw[key] for key in ("type", "name", "instance") if key in raw}
+    fields = ["description", "writable"]
+    if kind.startswith("multi-state-"):
+        value = raw.get("value")
+        spec["states"] = max(2, value) if type(value) is int and 1 <= value <= 65535 else 2
+        spec["value"] = 1
+        fields.append("states")
+    elif kind.startswith("binary-"):
+        spec["value"] = False
+    elif kind == "characterstring-value":
+        spec["value"] = ""
+    else:
+        spec["value"] = 0 if kind == "accumulator" else 0.0
+        fields.append("units")
+        if kind == "accumulator":
+            fields.extend(("scale", "prescale", "max_pres_value", "maxPresValue"))
+
+    supplied = {key: raw[key] for key in (*fields, "value") if raw.get(key) is not None}
+    if "units" in supplied:
+        try:
+            supplied["units"] = native_units(supplied["units"])
+        except ValueError:
+            del supplied["units"]
+    try:
+        return _normalize_point({**spec, **supplied}, location)
+    except ValueError:
+        # Recover only the bad cells. Check limits before the initial value,
+        # so an out-of-range count cannot discard a valid maximum or scale.
+        result = _normalize_point(spec, location)
+        for key, candidate in supplied.items():
+            try:
+                result = _normalize_point({**spec, key: candidate}, location)
+            except ValueError:
+                continue
+            spec[key] = candidate
+        return result
+
+
 def _normalize_point(raw: Mapping[str, Any], location: str) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise ValueError(f"{location}: object definition required")
@@ -209,6 +254,7 @@ def resolve_objects(
     names: Collection[str] = (),
     identifiers: Collection = (),
     location: str = "objects",
+    strict: bool = True,
 ) -> list[dict[str, Any]]:
     """Copy and validate a batch, reserving later explicit instances before automatic ones."""
     result = []
@@ -216,7 +262,7 @@ def resolve_objects(
     reserved: set[tuple[ObjectType, int]] = set()
     for index, raw in enumerate(definitions):
         path = f"{location}[{index}]"
-        obj = _normalize_point(raw, path)
+        obj = _normalize_point(raw, path) if strict else _batch_point(raw, path)
         name = obj["name"]
         if name in names or name in pending_names:
             raise ValueError(f"{path}.name: duplicate or reserved object name {name!r}")

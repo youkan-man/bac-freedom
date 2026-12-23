@@ -39,6 +39,7 @@ from bacpypes3.service.device import WHO_HAS_TIMEOUT, WHO_IS_TIMEOUT
 from bacpypes3.vlan import VirtualNetwork
 
 from ._broadcast import BroadcastTransport
+from ._changes import ValueListener
 from ._worker import Worker, on_worker, scheduled
 
 
@@ -89,6 +90,7 @@ class _ManagedApplication(Application):
         super().__init__(*args, **kwargs)
         self._owned_tasks: set[asyncio.Task] = set()
         self._read_only: set[Object] = set()
+        self._listeners: dict[int, ValueListener] = {}
         self._closed = False
 
     @on_worker
@@ -103,6 +105,16 @@ class _ManagedApplication(Application):
     def delete_object(self, obj: Object) -> None:
         super().delete_object(obj)
         self._read_only.discard(obj)
+        for identifier, listener in tuple(self._listeners.items()):
+            if listener.point is obj:
+                self._listeners.pop(identifier).close()
+
+    def _check_changes(self, obj: Object | None) -> None:
+        if not self._listeners or hasattr(obj, "_property_monitors"):
+            return
+        for listener in self._listeners.values():
+            if listener.point is obj:
+                listener.check()
 
     def _write_error(
         self, oid: ObjectIdentifier, prop: PropertyIdentifier, value: Any
@@ -141,6 +153,7 @@ class _ManagedApplication(Application):
         if error:
             raise PropertyError(error)
         await super().do_WritePropertyRequest(apdu)
+        self._check_changes(self.get_object_id(apdu.objectIdentifier))
 
     async def do_WritePropertyMultipleRequest(self, apdu: WritePropertyMultipleRequest) -> None:
         # Check permissions before handing the entire request to BACpypes3.
@@ -160,7 +173,12 @@ class _ManagedApplication(Application):
                             propertyArrayIndex=prop.propertyArrayIndex,
                         ),
                     )
-        await super().do_WritePropertyMultipleRequest(apdu)
+        try:
+            await super().do_WritePropertyMultipleRequest(apdu)
+        finally:
+            # Earlier members can succeed even if a later property fails.
+            for spec in apdu.listOfWriteAccessSpecifications:
+                self._check_changes(self.get_object_id(spec.objectIdentifier))
 
     def _local_destination(self, address: Any) -> Any:
         if self._closed:
@@ -293,6 +311,9 @@ class _ManagedApplication(Application):
         if self._closed:
             return
         self._closed = True
+        for listener in self._listeners.values():
+            listener.close()
+        self._listeners.clear()
         for task in tuple(self._owned_tasks):
             task.cancel()
         for requests in tuple(self._requests.values()):

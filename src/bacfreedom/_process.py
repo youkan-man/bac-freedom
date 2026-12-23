@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import os
 import weakref
 from concurrent.futures import Future
@@ -117,11 +118,21 @@ class Reference:
         member = getattr(_TYPES[self._kind], name, None)
         if name == "cov" and _TYPES[self._kind] is VirtualDevice:
             return self._subscribe
+        if name == "on_change" and _TYPES[self._kind] in (VirtualDevice, ObjectFactory):
+            return self._on_change
         if callable(member):
             return _Method(self, name)
         return self._channel.exchange(self._token, name)
 
     def _subscribe(self, address, objectID, lifetime=900, confirmed=False, callback=None):
+        return self._receive_events("@cov", (address, objectID, lifetime, confirmed), callback)
+
+    def _on_change(self, point, callback):
+        if not callable(callback):
+            raise TypeError("callback must be callable")
+        return self._receive_events("@change", (point,), callback)
+
+    def _receive_events(self, name, args, callback):
         # Callbacks stay in the subscriber process, including local closures.
         deliver = caller_callback(callback)
         ready = Future()
@@ -129,7 +140,7 @@ class Reference:
         async def receive():
             try:
                 with self._channel.connect() as conn:
-                    conn.send((self._token, "@cov", (address, objectID, lifetime, confirmed), {}))
+                    conn.send((self._token, name, args, {}))
                     ok, identifier = conn.recv()
                     if not ok:
                         raise identifier
@@ -141,16 +152,23 @@ class Reference:
                         if isinstance(event, tuple):
                             raise event[1]
                         if event and deliver is not None:
-                            result = deliver(**event)
-                            if inspect.isawaitable(result):
-                                await result
+                            try:
+                                result = (
+                                    deliver(*event["args"])
+                                    if name == "@change"
+                                    else deliver(**event)
+                                )
+                                if inspect.isawaitable(result):
+                                    await result
+                            except Exception:
+                                logging.getLogger(__name__).exception("Subscriber callback failed")
             except BaseException as exc:
                 if not ready.done():
                     ready.set_exception(exc)
                 elif not isinstance(exc, (OSError, EOFError, asyncio.CancelledError)):
                     raise
 
-        Thread(target=lambda: asyncio.run(receive()), name="BacnetCOV", daemon=True).start()
+        Thread(target=lambda: asyncio.run(receive()), name="BacnetEvents", daemon=True).start()
         return ready.result(timeout=5)
 
     def __getitem__(self, key):
@@ -272,8 +290,8 @@ class Gateway:
         with connection:
             try:
                 token, name, args, kwargs = message if message is not None else connection.recv()
-                if name == "@cov":
-                    self._send_events(connection, token, args)
+                if name in ("@cov", "@change"):
+                    self._send_events(connection, token, name, args)
                     return
                 if name == "@running":
                     result = self.worker.running
@@ -302,16 +320,29 @@ class Gateway:
                 except Exception:
                     connection.send((False, RuntimeError(f"{type(exc).__name__}: {exc}")))
 
-    def _send_events(self, connection, token, args):
+    def _send_events(self, connection, token, name, args):
         events = SimpleQueue()
 
         def subscribe():
             device = self._objects[token]
-            identifier = device.cov(*args, callback=lambda **event: events.put(self._encode(event)))
-            device.cov_tasks[identifier].add_done_callback(lambda _: events.put(None))
-            return device, identifier
+            if name == "@change":
+                if isinstance(device, ObjectFactory):
+                    device = device._device
+                identifier = device.on_change(
+                    *self._resolve(args), callback=lambda *v: events.put({"args": self._encode(v)})
+                )
+                task = device.app._listeners[identifier].task
+                cancel = device.cancel_change
+            else:
+                identifier = device.cov(
+                    *args, callback=lambda **event: events.put(self._encode(event))
+                )
+                task = device.cov_tasks[identifier]
+                cancel = device.cancel_cov
+            task.add_done_callback(lambda _: events.put(None))
+            return cancel, identifier
 
-        device, identifier = self.worker.call(subscribe)
+        cancel, identifier = self.worker.call(subscribe)
         try:
             connection.send((True, identifier))
             while not self.worker.closing and not connection.poll():
@@ -324,7 +355,7 @@ class Gateway:
                     return
         finally:
             if self.worker.running:
-                device.cancel_cov(identifier)
+                cancel(identifier)
 
     def _resolve(self, value):
         if isinstance(value, Reference):

@@ -104,6 +104,7 @@ with BacnetService() as service:
 - 複数の同期操作を途中で他の呼び出しに割り込まれずに実行するには、短い同期関数にまとめて渡します。非同期処理は `await` の間に他の通信も進みます。専用スレッド内で同じサービスに同期関数を渡した場合は、その場で実行します。未完了の Future を専用スレッドが同期的に待って循環する場合は `RuntimeError` を返します。非同期関数には `await service.invoke(...)` を使ってください。
 - `device.write()`、`device.i_am()`、`device.discover()`、`device.disconnect()` は、呼び出し元にイベントループがあればそこで await できる Future を、同期スレッドでは `concurrent.futures.Future` を返します。
 - `device.cov(..., callback=...)` の通知は、登録時に実行中のイベントループがあればそのループで順番に届きます。登録したループを閉じる前に `device.cancel_cov(id)` を呼んでください。同期スレッドからの登録では専用ループがコールバックを実行するので、短時間で処理してください。
+- `device.on_change(point, callback)` は登録元の asyncio ループに通知します。通常の同期スレッドから登録した同期関数は、通信ループとは別のスレッドで動きます。子プロセスから登録すると、そのプロセスにポイントの参照と変更前後の値が届きます。登録時のクロージャをそのまま使えます。終了前に `device.cancel_change(token)` で解除できます。
 - 外部の BAC0／BACpypes3 クライアントを使う場合、`await service.register_routes(client)` はそのクライアントのイベントループから呼びます。
 
 [examples/threaded_service.py](../examples/threaded_service.py) では4スレッドで積算し、同期・非同期の両方から同じ値を BACnet 経由で読み出します。

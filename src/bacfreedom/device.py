@@ -32,6 +32,7 @@ from bacpypes3.pdu import (
 )
 from bacpypes3.primitivedata import Null, ObjectIdentifier, Unsigned
 
+from ._changes import ChangeCallback, ValueListener
 from ._worker import caller_callback, caller_future, on_worker, scheduled
 from .identity import DeviceIdentity
 from .objects import validate_count
@@ -143,6 +144,7 @@ class VirtualDevice(Lite):
         self.subscription_contexts = {}
         self._running_cov_tasks = {}
         self._next_cov_id = 0
+        self._next_change_id = 0
         self._owned_tasks: set[asyncio.Task] = set()
         self._pulse_remainders: weakref.WeakKeyDictionary[
             AccumulatorObject, tuple[Unsigned, int, int, int]
@@ -259,6 +261,28 @@ class VirtualDevice(Lite):
         """Read this device's current native presentValue without network traffic."""
         return self._local_point(point).presentValue
 
+    def on_change(self, point: _LocalPoint, callback: ChangeCallback) -> int:
+        """Subscribe to effective presentValue changes as callback(point, old, new)."""
+        if not callable(callback):
+            raise TypeError("callback must be callable")
+        if self._worker is not None and not self._worker.owner:
+            return self._worker.call(self.on_change, point, caller_callback(callback, offload=True))
+        obj = self._local_point(point)
+        self._next_change_id += 1
+        identifier = self._next_change_id
+        listener = ValueListener(obj, callback, self._spawn)
+        self.app._listeners[identifier] = listener
+        # A subscriber loop can close independently of the device.
+        listener.task.add_done_callback(lambda _: self.cancel_change(identifier))
+        return identifier
+
+    @on_worker
+    def cancel_change(self, identifier: int) -> None:
+        """Remove a local listener. Repeated cancellation is harmless."""
+        listener = self.app._listeners.pop(identifier, None)
+        if listener is not None:
+            listener.close()
+
     @on_worker
     def set_value(self, point: _LocalPoint, value: Any) -> None:
         """Update a local point, including simulated inputs, using its native setter."""
@@ -268,6 +292,7 @@ class VirtualDevice(Lite):
                 validate_count(value, obj.maxPresValue, "presentValue")
             self._pulse_remainders.pop(obj, None)
         obj.presentValue = value
+        self.app._check_changes(obj)
 
     @on_worker
     def add_pulses(self, point: _LocalPoint, pulses: int = 1) -> Unsigned:
@@ -296,6 +321,7 @@ class VirtualDevice(Lite):
             carry = previous[3]
         increment, remainder = divmod(carry + pulses * multiplier, divisor)
         obj.presentValue = (obj.presentValue + increment) % (obj.maxPresValue + 1)
+        self.app._check_changes(obj)
         if remainder:
             self._pulse_remainders[obj] = (obj.presentValue, multiplier, divisor, remainder)
         else:
@@ -508,6 +534,8 @@ class VirtualDevice(Lite):
         self._closing = True
         errors = []
         try:
+            for identifier in tuple(self.app._listeners):
+                self.cancel_change(identifier)
             tasks = tuple(self._owned_tasks)
             for task in tasks:
                 task.cancel()

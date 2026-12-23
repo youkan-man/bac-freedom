@@ -83,7 +83,7 @@ MAC はバイト列として識別します。整数 `1` と `"0x01"` は同じ�
 
 ### objects
 
-CLI と Python の `device.objects.create_many()` には同じ定義を渡せます。[設定例](../examples/object_factory.json) では、先頭の室温と後続の外気温を同じ種類にして、外気温だけに固定番号を指定しています。
+以下は CLI の JSON と Python の `device.objects.create_many(..., strict=True)` の要件です。Python の通常の一括作成では [省略時の既定値](#オブジェクトの登録) を使います。[設定例](../examples/object_factory.json) では、先頭の室温と後続の外気温を同じ種類にして、外気温だけに固定番号を指定しています。
 
 | フィールド | 必須／既定値 | 意味 |
 |---|---|---|
@@ -172,6 +172,15 @@ Python API では `mac` も省略できます。その場合は、決定した I
 
 優先度制御に対応するポイントでは、1 が最優先で 16 が最低です。標準の出力では `set_value` と優先度を省略した `write_value` は優先度 16 で動作します。優先度 8 の指令中に `set_value(point, 22.0)` を呼んでも、8 の指令が優先されます。8 を解除すると次の有効な指令が反映され、全て解除すると `relinquishDefault` に戻ります。読み取り専用のポイントへの遠隔書き込みは `writeAccessDenied` になります。
 
+### 値変更のコールバック
+
+`token = device.on_change(point, callback)` で登録し、`device.cancel_change(token)` で解除します。`device.objects.on_change` と `device.objects.cancel_change` も同じ登録先を使います。ポイントは登録済みのオブジェクト、名前、または `("analog-value", 1)` で指定できます。
+
+- `callback(point, old, new)` に対象のオブジェクト、変更前の値、変更後の値を渡します。同期関数と `async def` の両方に対応します。各登録の通知は非同期に順番に届き、登録時の初期値は通知しません。
+- ローカル操作、BACnet の WriteProperty・WritePropertyMultiple、指令解除で実際の値が変わると通知します。拒否された要求や優先度の低い指令で値が変わらなければ通知しません。失敗したコールバックはログに残し、次の変更を引き続き受け取ります。
+- BACpypes3 の標準監視機能を使います。これを持たない `AccumulatorObject` などでは `set_value`、`add_pulses`、BACnet 書き込みの完了時に値を比較します。生の `presentValue` への直接代入だけは登録中に50ミリ秒間隔で確認するため、短時間の中間値を取りこぼすことがあります。連続更新には `device.set_value` または `device.add_pulses` を使ってください。
+- ポイント削除時とデバイス終了時に登録を解除します。処理中の通知を待ちたい場合は終了前にコールバックからイベントなどで完了を知らせてください。BACnet の COV 購読は別途 `device.cov` で行います。
+
 ### オブジェクトの登録
 
 `points = device.objects` として使います。`Lab.device()`、`BacnetService.create_device()`、`BAC0.start(shared=lab)` で作ったデバイスで共通です。各メソッドは登録済みの標準オブジェクトを返します。
@@ -194,7 +203,11 @@ Python API では `mac` も省略できます。その場合は、決定した I
 
 `points["Room"]`、`points["analog-input", 1]`、`points["analogInput", 1]` で登録したインスタンスを参照できます。番号・名前は Application の現在の登録内容を使います。`for obj in points` では Device と Network Port も含めて列挙します。
 
-`points.create_many(definitions)` は [objects](#objects) の定義をまとめて検証し、登録したオブジェクトを入力順のタプルで返します。登録中に失敗した場合は、その呼び出しで追加した分だけを取り消します。定義そのものは変更しないため、同じリストを複数台に適用できます。
+`points.create_many(definitions)` と `points.many(definitions)` は登録した標準オブジェクトを入力順のタプルで返します。定義は変更せず、同じリストを複数台に適用できます。
+
+- 既定では未知の列、種類に合わない項目、無効なオプションを無視します。`value` が省略・`None`・不正な値なら個別作成時と同じ初期値になります。多状態の `states` がない場合は2状態とし、指定された初期値が3〜65535ならその番号まで状態を用意します。
+- `type` と `name` は必須です。重複や不正な `instance` はエラーです。登録に失敗した場合は、その呼び出しで追加した分だけを取り消します。
+- `strict=True` は CLI と同じ [objects](#objects) の検証を行います。初期値の誤りや未知の項目を検出したい場合に使います。
 
 その他の標準クラスも、`create()` にクラスとコンストラクタ引数を渡して登録できます。作成済みのインスタンスには `add()` を使います。
 

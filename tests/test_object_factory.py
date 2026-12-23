@@ -194,5 +194,80 @@ async def test_invalid_batch_leaves_no_partial_device_or_consumed_id(udp_port, i
     async with Lab(port=udp_port) as lab:
         device = lab.device()
         with pytest.raises(ValueError, match=r"objects\[1\]"):
-            device.objects.create_many(batch)
+            device.objects.create_many(batch, strict=True)
         assert device.objects.analog_input("First").objectIdentifier[1] == 1
+
+
+async def test_many_uses_type_defaults_and_ignores_irrelevant_and_invalid_cells(udp_port):
+    rows = [
+        {"type": "analog-input", "name": "A", "units": "degreesCelsius", "states": 3},
+        {"type": "analog-output", "name": "B", "value": None, "units": "unknown"},
+        {"type": "analog-value", "name": "C", "description": 4, "value": 13.5, "units": 62},
+        {"type": "binary-input", "name": "D", "units": "noUnits", "value": "bad"},
+        {"type": "binary-output", "name": "E", "value": True, "states": []},
+        {"type": "binary-value", "name": "F", "scale": 1},
+        {"type": "multi-state-input", "name": "G"},
+        {"type": "multi-state-output", "name": "H", "value": 4},
+        {"type": "multi-state-value", "name": "I", "states": ["Low", "High"], "value": 6},
+        {"type": "characterstring-value", "name": "J", "units": None, "writable": "bad"},
+        {
+            "type": "accumulator",
+            "name": "K",
+            "prescale": [2, 0],
+            "scale": 0.5,
+            "maxPresValue": 9,
+            "value": -1,
+        },
+    ]
+    for row in rows:
+        row["spreadsheet_column"] = 123
+        row["presentValue"] = 987
+    original = copy.deepcopy(rows)
+    async with Lab(port=udp_port) as lab:
+        dev = lab.device()
+        points = dev.objects.create_many(iter(rows))
+        assert [p.presentValue for p in points] == [
+            0,
+            0,
+            13.5,
+            BinaryPV.inactive,
+            BinaryPV.active,
+            BinaryPV.inactive,
+            1,
+            4,
+            1,
+            "",
+            0,
+        ]
+        assert points[0].units == 62
+        assert points[2].units == 62
+        assert points[2].description == "C"
+        assert points[6].numberOfStates == 2
+        assert points[7].numberOfStates == 4
+        assert list(points[8].stateText) == ["Low", "High"]
+        assert points[10].maxPresValue == 9 and points[10].prescale is None
+        assert points[10].scale.floatScale == 0.5
+        assert all(dev.objects[p.objectName] is p for p in points)
+        assert rows == original
+        with pytest.raises(ValueError, match="unknown fields"):
+            lab.device().objects.create_many(rows, strict=True)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"name": "Bad"},
+        {"type": "binary-value"},
+        {"type": "unknown", "name": "Bad"},
+        {"type": "binary-value", "name": "First"},
+        {"type": "analog-input", "name": "Bad", "instance": False},
+        {"type": "analog-input", "name": "Bad", "instance": 3},
+        {"type": "analog-input", "name": "NetworkPort-1"},
+    ],
+)
+async def test_many_never_ignores_invalid_identity_or_partially_registers(udp_port, invalid):
+    async with Lab(port=udp_port) as lab:
+        dev = lab.device()
+        with pytest.raises(ValueError):
+            dev.objects.many([dict(type="analog-input", name="First", instance=3), invalid])
+        assert dev.app.get_object_name("First") is None

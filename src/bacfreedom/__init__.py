@@ -8,7 +8,7 @@ from .lab import Lab
 from .patch import install_patch, is_patched, uninstall_patch
 from .service import BacnetService, BacnetServiceProtocol, BacnetSettings
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "BacnetService",

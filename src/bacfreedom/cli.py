@@ -212,7 +212,7 @@ async def serve(config: dict[str, Any], duration: float | None = None) -> None:
             inventory = []
             for cfg in config["devices"]:
                 device = lab.device(**{k: v for k, v in cfg.items() if k != "objects"})
-                device.objects.create_many(cfg["objects"])
+                device.objects.create_many(cfg["objects"], strict=True)
                 inventory.append(
                     {
                         "device_id": device.identity.device_id,

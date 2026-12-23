@@ -297,22 +297,30 @@ def caller_future(future: Future):
     return asyncio.wrap_future(future, loop=loop)
 
 
-def caller_callback(callback):
-    """Deliver COV events on the subscriber's loop, preserving notification order."""
+def caller_callback(callback, *, offload=False):
+    """Deliver events on the subscriber's loop, preserving notification order."""
     if callback is None:
         return None
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
+        if offload and not inspect.iscoroutinefunction(callback):
+
+            async def threaded(*args, **kwargs):
+                result = await asyncio.to_thread(callback, *args, **kwargs)
+                if inspect.isawaitable(result):
+                    await result
+
+            return threaded
         return callback
 
-    async def deliver(kwargs):
-        result = callback(**kwargs)
+    async def deliver(args, kwargs):
+        result = callback(*args, **kwargs)
         if inspect.isawaitable(result):
             await result
 
-    async def forward(**kwargs):
-        coroutine = deliver(kwargs)
+    async def forward(*args, **kwargs):
+        coroutine = deliver(args, kwargs)
         try:
             future = asyncio.run_coroutine_threadsafe(coroutine, loop)
         except RuntimeError:
