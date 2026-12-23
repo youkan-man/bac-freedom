@@ -21,12 +21,12 @@ class ConfigurationError(ValueError):
 
 
 _LAB_DEFAULTS = {
-    "ip": "127.0.0.1/32",
+    "ip": "127.0.0.1/8",
     "port": 47808,
     "network": 2000,
     "ip_network": 1,
     "router_device_id": 4194302,
-    "receive_broadcast": False,
+    "receive_broadcast": True,
 }
 _DEVICE_FIELDS = {"device_id", "mac", "name", "key", "network", "objects"}
 

@@ -31,6 +31,7 @@ def test_validate_does_not_open_sockets(configuration, tmp_path, monkeypatch, ca
     assert main(["validate", str(path)]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "valid"
+    assert result["config"]["lab"]["receive_broadcast"] is True
     assert [device["mac"] for device in result["config"]["devices"]] == ["0x01", "0x02", "0x01"]
 
 

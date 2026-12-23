@@ -398,8 +398,9 @@ class _ExclusiveDatagramServer(Server[PDU]):
             # Outbound broadcasts use the same socket as unicast traffic.
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             sock.setblocking(False)
-            # Winsock delivers broadcasts to a socket bound to the interface.
-            if self.receive_broadcast and sys.platform != "win32":
+            # Linux needs destination metadata to accept broadcasts with one
+            # socket. On other platforms keep the interface-specific bind.
+            if self.receive_broadcast and sys.platform == "linux":
                 self.local_transport = BroadcastTransport(
                     sock, self.address, _DatagramProtocol(self)
                 )
@@ -548,12 +549,12 @@ class SharedTransport:
 
     def __init__(
         self,
-        ip: str = "127.0.0.1/32",
+        ip: str = "127.0.0.1/8",
         port: int = 47808,
         network: int = 2000,
         ip_network: int = 1,
         router_device_id: int = 4194302,
-        receive_broadcast: bool = False,
+        receive_broadcast: bool = True,
     ) -> None:
         interface = ipaddress.IPv4Interface(ip)
         if interface.ip.is_unspecified or interface.ip.is_multicast:

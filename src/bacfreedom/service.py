@@ -35,12 +35,12 @@ _T = TypeVar("_T")
 class BacnetSettings:
     """Immutable, validated options for the service's shared BACnet endpoint."""
 
-    ip: str = "127.0.0.1/32"
+    ip: str = "127.0.0.1/8"
     port: int = 47808
     network: int = 2000
     ip_network: int = 1
     router_device_id: int = 4194302
-    receive_broadcast: bool = False
+    receive_broadcast: bool = True
 
     def __post_init__(self) -> None:
         # Lab construction validates the same options as the module API.  It

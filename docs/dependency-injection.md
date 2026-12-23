@@ -41,7 +41,7 @@ async def run(service: BacnetService, catalog: DeviceCatalog) -> None:
         print(catalog.device_id_for("ahu/a"))
 
 
-settings = BacnetSettings(ip="127.0.0.1/32", port=47808, network=2000)
+settings = BacnetSettings(ip="127.0.0.1/8", port=47808, network=2000)
 service = BacnetService(settings)
 catalog = DeviceCatalog(service)
 asyncio.run(run(service, catalog))
@@ -61,7 +61,7 @@ python examples/dependency_injection.py
 
 サービスはアプリケーション全体で共有し、[ObjectFactory](configuration.md#オブジェクトの登録) はデバイスごとの `device.objects` を使います。機器ごとにポイントを定義する関数には、その機器の `device.objects` だけを渡せます。
 
-外部クライアントには、サービスの稼働中に各デバイスが独立した Device として応答します。ポイントの公開操作は不要です。共有 IP を指定する場合は `await discover_devices(client, service.endpoint)` で各デバイスの I-Am を取得できます。IP を指定せず自動探索する場合は [ブロードキャスト受信の設定](../README.md#クライアントに共有-ip-を指定せず自動探索する) を確認してください。
+外部クライアントには、サービスの稼働中に各デバイスが独立した Device として応答します。ポイントの公開操作は不要です。共有 IP を指定する場合は `await discover_devices(client, service.endpoint)` で各デバイスの I-Am を取得できます。ブロードキャストの受信は既定で有効です。IP を指定せず自動探索する場合は [ブロードキャスト受信の設定](../README.md#クライアントに共有-ip-を指定せず自動探索する) を確認してください。
 
 3台の Device ID と MAC は自動割当てです。読出しは各デバイスの BACnet アドレスを通る実際の要求応答で行います。結果と割当てられた ID を出力し、コンテキスト終了時に全デバイスが閉じたことも確認します。
 
@@ -175,7 +175,7 @@ async def provide_bacnet(settings: BacnetSettings) -> AsyncIterator[BacnetServic
 
 
 async def application() -> None:
-    settings = BacnetSettings(ip="127.0.0.1/32", port=47808)
+    settings = BacnetSettings(ip="127.0.0.1/8", port=47808)
     async with provide_bacnet(settings) as bacnet:
         catalog = DeviceCatalog(bacnet)
         await bacnet.create_device_async(name="AHU-A", key="ahu/a")

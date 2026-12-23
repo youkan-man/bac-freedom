@@ -65,7 +65,7 @@ async def run_application(
 
 def main() -> None:
     # Composition happens before an event loop exists; constructors do not bind.
-    service = BacnetService(BacnetSettings(ip="127.0.0.1/32", port=47808))
+    service = BacnetService(BacnetSettings(ip="127.0.0.1/8", port=47808))
     equipment = EquipmentSetup(service)
     reader = TemperatureReader(service)
     asyncio.run(run_application(service, equipment, reader))

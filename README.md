@@ -189,7 +189,7 @@ from bacfreedom import Lab, install_patch, uninstall_patch
 async def main():
     install_patch()
     try:
-        async with Lab(ip="127.0.0.1/32", port=47808, network=2000) as lab:
+        async with Lab(ip="127.0.0.1/8", port=47808, network=2000) as lab:
             async with BAC0.start(
                 shared=lab,
                 deviceId=1001,
@@ -348,6 +348,12 @@ bac-freedom serve examples/auto_ids.json --duration 5
 
 共有 IP に通常の Who-Is を送ると、ルーター（既定 ID `4194302`）と範囲内の仮想デバイスが個別に I-Am を返します。`device.objects` で登録したポイントは各仮想デバイスの `objectList` に入ります。クライアントで `2000:1` などの応答元を開いてください。ルーターの一覧にはルーター自身とネットワークポートが表示されます。
 
+[BACnet Workbench Client 0.5.1](https://github.com/youkan-man/app-bacnet-client/releases/tag/v0.5.1) 以降では、次の手順で配下の機器を開けます。
+
+1. 同じ PC で動かす場合は、BacFreedom を `127.0.0.1:47808`、クライアントの通信設定を `127.0.0.1:47809` にします。
+2. 「保存した機器」で `127.0.0.1:47808` を登録し、「機器を探す」で「選択した機器のみ」を選んで探索します。
+3. 探索結果で目的の Device ID の「オブジェクト」を開きます。`2000:0x000002@127.0.0.1` のように、仮想ネットワーク番号、MAC、共有入口を含む経路でポイントを読み取ります。
+
 BACpypes3 の `who_is(address=IPv4Address(...))` は指定 IP と一致する1台だけを返します。外部の BAC0 または BACpypes3 クライアントでは、次のように `discover_devices` を使うと、共有 IP とポートから経路を自動取得して配下のデバイスを列挙できます。仮想ネットワーク番号の事前登録は不要です。
 
 ```python
@@ -363,12 +369,12 @@ for iam in await discover_devices(client, "127.0.0.1:47808"):
 
 ### クライアントに共有 IP を指定せず自動探索する
 
-既定では指定 IP だけにバインドします。Linux ではこの状態で IP ブロードキャスト宛ての Who-Is が届かず、ルーターも探索できません。自動探索を受けたい場合はサービス側で `receive_broadcast=True` を指定します。以下は Linux のループバックで `127.255.255.255:47808` 宛ての探索を受ける例です。
+サービス、`Lab`、CLI は既定でブロードキャスト受信が有効です。以下は Linux のループバックで `127.255.255.255:47808` 宛ての探索を受ける例です。受信を無効にする設定は `BacnetSettings(receive_broadcast=False)`、JSON では `lab.receive_broadcast` に `false` を指定します。
 
 ```python
 from bacfreedom import BacnetService, BacnetSettings
 
-settings = BacnetSettings(ip="127.0.0.1/8", port=47808, receive_broadcast=True)
+settings = BacnetSettings()
 with BacnetService(settings) as service:
     device = service.create_device(name="Meter")
     device.objects.accumulator("Pulses", 17)
@@ -383,6 +389,7 @@ python examples/client.py --broadcast
 
 - 別の PC から使う場合は、サービス側の `ip` を試験用 LAN の実際の IPv4 アドレスとプレフィックスに変更してください。ループバックは同じ PC 内だけで使えます。
 - クライアントは同一サブネットのブロードキャスト宛てに、サービスの UDP ポートへ Who-Is を送ります。同じ PC でこのポートをクライアントも占有する場合は、クライアントの送信元ポートを分けるか、別の PC を使います。
+- Workbench の新規設定ではブロードキャスト探索が有効です。保存済みの設定は引き継がれます。送信元と探索先でポートが違う場合は、上記の共有 IP 指定で探索してください。
 - Linux で有効にすると1本のソケットで `0.0.0.0:ポート` を占有し、宛先を確認して設定 IP と対応するブロードキャストを受け取ります。`.255` 用の追加ソケットは作りません。OS ごとの動作は [設定と API](docs/configuration.md#lab) を参照してください。
 
 ## 識別と対応範囲

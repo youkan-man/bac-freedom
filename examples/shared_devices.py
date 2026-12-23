@@ -10,7 +10,7 @@ from bacfreedom import Lab, install_patch, uninstall_patch
 async def main() -> None:
     install_patch()
     try:
-        async with Lab(ip="127.0.0.1/32", port=47808, network=2000) as lab:
+        async with Lab(ip="127.0.0.1/8", port=47808, network=2000) as lab:
             async with BAC0.start(shared=lab, deviceId=1001, mac=1, localObjName="AHU-A") as a:
                 async with BAC0.start(shared=lab, deviceId=1002, mac=2, localObjName="AHU-B") as b:
                     a.add_analog_value("Temperature", 1, 21.5, units="degreesCelsius")

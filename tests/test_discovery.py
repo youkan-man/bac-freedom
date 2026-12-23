@@ -68,8 +68,9 @@ async def test_unreachable_router_and_invalid_timeout(udp_port):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux IP_PKTINFO and loopback broadcast")
+@pytest.mark.parametrize("host", ["127.0.0.2/8", "127.0.0.1/32"])
 @deadline(5)
-async def test_broadcast_discovery_single_socket_and_routed_reads(udp_port, monkeypatch):
+async def test_broadcast_discovery_single_socket_and_routed_reads(udp_port, monkeypatch, host):
     # The client uses a separate ephemeral port on the same host. Set only
     # the destination for its local broadcasts, without giving it a router IP.
     async with independent_client() as client:
@@ -83,7 +84,7 @@ async def test_broadcast_discovery_single_socket_and_routed_reads(udp_port, monk
                 bindings.append(endpoint)
             return original(sock, endpoint)
 
-        settings = BacnetSettings(ip="127.0.0.2/8", port=udp_port, receive_broadcast=True)
+        settings = BacnetSettings(ip=host, port=udp_port)
         with monkeypatch.context() as patch:
             patch.setattr(socket.socket, "bind", record_bind)
             async with BacnetService(settings) as service:
@@ -96,22 +97,23 @@ async def test_broadcast_discovery_single_socket_and_routed_reads(udp_port, monk
                 ports = await client.read_object_list(router.pduSource, router.iAmDeviceIdentifier)
                 assert all(str(obj).startswith(("device,", "network-port,")) for obj in ports)
                 assert bindings == [("0.0.0.0", udp_port)]
-                assert not await wire_discover(f"127.0.0.1:{udp_port}")
+                assert not await wire_discover(f"127.0.0.3:{udp_port}")
                 direct = await wire_discover(service.endpoint)
                 assert set(direct) == {1, 2, 4194302}
-                assert {peer for peer, _ in direct.values()} == {("127.0.0.2", udp_port)}
+                assert {peer for peer, _ in direct.values()} == {(host.split("/")[0], udp_port)}
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind(("0.0.0.0", udp_port))
 
 
 def test_receive_broadcast_requires_explicit_boolean():
+    assert BacnetSettings().receive_broadcast is True
     with pytest.raises(ValueError, match="receive_broadcast"):
         BacnetSettings(receive_broadcast="false")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux loopback broadcast")
 def test_separate_bac0_process_finds_factory_points_without_router_ip(udp_port):
-    settings = BacnetSettings(ip="127.0.0.2/8", port=udp_port, receive_broadcast=True)
+    settings = BacnetSettings(port=udp_port)
     with BacnetService(settings) as service:
         _create_devices(service)
         result = subprocess.run(

@@ -26,7 +26,7 @@ async def test_lab_binds_only_the_configured_address(udp_port, monkeypatch, pref
         return bind(sock, endpoint)
 
     monkeypatch.setattr(socket.socket, "bind", record_bind)
-    async with Lab(ip=str(interface), port=udp_port) as lab:
+    async with Lab(ip=str(interface), port=udp_port, receive_broadcast=False) as lab:
         meter = lab.device()
         reader = lab.device(network=2001)
         point = meter.objects.accumulator("Energy", 12)

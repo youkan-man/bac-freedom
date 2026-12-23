@@ -1,11 +1,11 @@
-"""Opt-in reception of IPv4 broadcasts and unicast on one Linux UDP socket."""
+"""Receive IPv4 broadcasts and unicast on one Linux UDP socket."""
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import socket
 import struct
-import sys
 
 from bacpypes3.pdu import IPv4Address
 
@@ -22,13 +22,12 @@ class BroadcastTransport:
     def __init__(
         self, sock: socket.socket, address: IPv4Address, protocol: asyncio.DatagramProtocol
     ) -> None:
-        if sys.platform != "linux":
-            raise NotImplementedError("receive_broadcast requires Linux or Windows")
         self._loop = asyncio.get_running_loop()
         self._socket = sock
         self._protocol = protocol
         self._ip = address.ip.packed
         self._destinations = {self._ip}
+        self._host_prefix = address.network.prefixlen == 32
         if address.network.prefixlen < 31:
             self._destinations.add(address.network.broadcast_address.packed)
         self._source = [(socket.IPPROTO_IP, _IP_PKTINFO, _PKTINFO.pack(0, self._ip, b""))]
@@ -49,10 +48,17 @@ class BroadcastTransport:
             if level != socket.IPPROTO_IP or option != _IP_PKTINFO:
                 continue
             _, local, destination = _PKTINFO.unpack(info)
+            # For a host-only address Linux still reports the interface's
+            # local address for an incoming subnet broadcast. Other unicast
+            # packets have their own destination in both fields.
             if destination == _LIMITED_BROADCAST:
                 if local != self._ip:
                     return
-            elif destination not in self._destinations:
+            elif destination not in self._destinations and not (
+                self._host_prefix
+                and local == self._ip
+                and not ipaddress.IPv4Address(destination).is_multicast
+            ):
                 return
             self._protocol.datagram_received(data, peer)
             return
