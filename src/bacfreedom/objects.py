@@ -7,7 +7,7 @@ local objects schedule work on the event loop during construction.
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from typing import Any, cast
+from typing import Any, Literal, TypeAlias, cast
 
 from BAC0.core.devices.local.object import CharacterStringValueObject
 from bacpypes3.basetypes import BinaryPV, EngineeringUnits, Prescale, PropertyIdentifier, Scale
@@ -30,6 +30,23 @@ from bacpypes3.local.multistate import (
 )
 from bacpypes3.object import AccumulatorObject, Object
 from bacpypes3.primitivedata import ObjectType
+
+PointKind: TypeAlias = Literal[
+    "accumulator",
+    "analog-input",
+    "analog-output",
+    "analog-value",
+    "binary-input",
+    "binary-output",
+    "binary-value",
+    "multi-state-input",
+    "multi-state-output",
+    "multi-state-value",
+    "characterstring-value",
+]
+PointDefinitions: TypeAlias = (
+    Iterable[Mapping[str, Any]] | Mapping[str, PointKind | Mapping[str, Any]]
+)
 
 # Only class references are shared. Names and identifiers belong to the Application.
 _CLASSES = {
@@ -246,6 +263,38 @@ def next_instance(
         if (kind, instance) not in occupied and (kind, instance) not in reserved:
             return instance
     raise ValueError(f"no free instance for {kind}")
+
+
+def point_rows(definitions: PointDefinitions) -> Iterable[Mapping[str, Any]]:
+    """Expand a name-indexed template without mutating the caller's dictionaries."""
+    if isinstance(definitions, (str, bytes)):
+        raise TypeError("expected a sequence of object definitions or a name mapping")
+    if not isinstance(definitions, Mapping):
+        yield from definitions
+        return
+    for name, options in definitions.items():
+        if isinstance(options, str):
+            yield {"name": name, "type": options}
+        elif isinstance(options, Mapping):
+            if options.get("name", name) != name:
+                raise ValueError(f"conflicting object name for {name!r}")
+            yield {**options, "name": name}
+        else:
+            raise TypeError(f"expected a point type or options for {name!r}")
+
+
+def prepare_points(
+    definitions: PointDefinitions,
+    *,
+    names: Collection[str],
+    identifiers: Collection = (),
+    strict: bool = False,
+) -> tuple[tuple[Object, bool], ...]:
+    """Validate a batch and construct its native objects before publishing any of them."""
+    specs = resolve_objects(
+        point_rows(definitions), names=names, identifiers=identifiers, strict=strict
+    )
+    return tuple((build_point(spec), spec["writable"]) for spec in specs)
 
 
 def resolve_objects(

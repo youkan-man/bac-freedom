@@ -10,7 +10,11 @@ import asyncio
 import inspect
 import shlex
 import weakref
+from collections.abc import Iterator, Mapping
 from concurrent.futures import Future
+from contextlib import contextmanager
+from itertools import chain
+from math import isfinite
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -43,6 +47,7 @@ if TYPE_CHECKING:
 
 _ObjectT = TypeVar("_ObjectT", bound=Object)
 _LocalPoint = Object | str | tuple[str | int, int]
+PointSelection = _LocalPoint | list[_LocalPoint] | tuple[_LocalPoint, ...]
 
 
 def _require_present_value(point: Object) -> None:
@@ -50,6 +55,21 @@ def _require_present_value(point: Object) -> None:
         raise TypeError("pass a registered BAC0 or BACpypes3 object")
     if point.get_property_type(PropertyIdentifier.presentValue) is None:
         raise ValueError(f"{point.objectIdentifier} has no presentValue")
+
+
+def _point_value(obj: Object, value: Any) -> Any:
+    """Use each native property's cast and respect configured counter and state limits."""
+    if isinstance(obj, AccumulatorObject) and obj.maxPresValue is not None:
+        validate_count(value, obj.maxPresValue, str(obj.objectName))
+    datatype = obj.get_property_type(PropertyIdentifier.presentValue)
+    try:
+        converted = value if isinstance(value, datatype) else datatype(datatype.cast(value))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid presentValue for {obj.objectName!r}: {exc}") from exc
+    states = getattr(obj, "numberOfStates", None)
+    if states is not None and not 1 <= converted <= states:
+        raise ValueError(f"{obj.objectName}: state must be between 1 and {states}")
+    return converted
 
 
 def build_write_request(args: str):
@@ -261,27 +281,107 @@ class VirtualDevice(Lite):
         """Read this device's current native presentValue without network traffic."""
         return self._local_point(point).presentValue
 
-    def on_change(self, point: _LocalPoint, callback: ChangeCallback) -> int:
+    def _select_points(self, selection: PointSelection | None) -> tuple[Object, ...]:
+        self._ensure_open()
+        if selection is None:
+            return self.objects.points()
+        # BACnet identifiers are also pairs. A tuple of two names or native
+        # points, including the return value of many(), is a group.
+        if isinstance(selection, tuple) and len(selection) == 2 and isinstance(selection[1], int):
+            return (self._local_point(selection),)
+        if isinstance(selection, (tuple, list)):
+            return tuple(
+                dict.fromkeys(obj for item in selection for obj in self._select_points(item))
+            )
+        return (self._local_point(selection),)
+
+    @on_worker
+    def get_values(self, *points: PointSelection) -> dict[str, Any]:
+        """Capture selected local values in one worker call. Omit points for all."""
+        selected = self._select_points(points or None)
+        return {str(obj.objectName): obj.presentValue for obj in selected}
+
+    @on_worker
+    def set_values(
+        self, values: Mapping[_LocalPoint, Any] | None = None, /, **named: Any
+    ) -> dict[str, Any]:
+        """Resolve and convert all inputs first. Return effective values after priority resolution."""
+        self._ensure_open()
+        if values is not None and not isinstance(values, Mapping):
+            raise TypeError("set_values expects a mapping or named values")
+        prepared: dict[Object, Any] = {}
+        items = () if values is None else values.items()
+        for key, value in chain(items, named.items()):
+            obj = self._local_point(key)
+            if obj in prepared:
+                raise ValueError(f"duplicate update for {obj.objectName!r}")
+            prepared[obj] = _point_value(obj, value)
+        for obj, value in prepared.items():
+            self.set_value(obj, value)
+        return {str(obj.objectName): obj.presentValue for obj in prepared}
+
+    def on_change(self, point: PointSelection | None, callback: ChangeCallback) -> int:
         """Subscribe to effective presentValue changes as callback(point, old, new)."""
         if not callable(callback):
             raise TypeError("callback must be callable")
         if self._worker is not None and not self._worker.owner:
             return self._worker.call(self.on_change, point, caller_callback(callback, offload=True))
-        obj = self._local_point(point)
+        points = self._select_points(point)
+        if not points and point is not None:
+            raise ValueError("choose at least one point or use None to watch all points")
         self._next_change_id += 1
         identifier = self._next_change_id
-        listener = ValueListener(obj, callback, self._spawn)
+        listener = ValueListener(points, callback, self._spawn, follow=point is None)
         self.app._listeners[identifier] = listener
         # A subscriber loop can close independently of the device.
         listener.task.add_done_callback(lambda _: self.cancel_change(identifier))
         return identifier
 
+    @contextmanager
+    def watch(self, callback: ChangeCallback, *points: PointSelection) -> Iterator[int]:
+        """Subscribe for a with-block. No selection includes points added later."""
+        token = self.on_change(points or None, callback)
+        try:
+            yield token
+        finally:
+            if not self.closed:
+                self.cancel_change(token, drain=True)
+
     @on_worker
-    def cancel_change(self, identifier: int) -> None:
+    async def wait_for_value(
+        self, point: _LocalPoint, expected: Any, *, timeout: float = 5.0
+    ) -> Any:
+        """Wait for a matching effective value without a polling loop on the caller."""
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be a positive finite number")
+        obj = self._local_point(point)
+        expected = _point_value(obj, expected)
+        current = obj.presentValue
+        if current == expected:
+            return current
+        ready = asyncio.get_running_loop().create_future()
+
+        def changed(_obj, _old, new):
+            if not ready.done() and new == expected:
+                ready.set_result(new)
+
+        def removed(_task):
+            if not ready.done():
+                ready.set_exception(ApplicationNotStarted("point or device was removed"))
+
+        token = self.on_change(obj, changed)
+        try:
+            self.app._listeners[token].task.add_done_callback(removed)
+            return await asyncio.wait_for(ready, timeout)
+        finally:
+            self.cancel_change(token)
+
+    @on_worker
+    def cancel_change(self, identifier: int, *, drain: bool = False) -> None:
         """Remove a local listener. Repeated cancellation is harmless."""
         listener = self.app._listeners.pop(identifier, None)
         if listener is not None:
-            listener.close()
+            listener.close(drain=drain)
 
     @on_worker
     def set_value(self, point: _LocalPoint, value: Any) -> None:

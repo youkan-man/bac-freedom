@@ -51,7 +51,12 @@ class Pipes:
             self.listener.close()
         else:
             os.close(self.fd)
-            rmtree(self.directory)
+            # Retire the whole namespace before walking it. A returning caller
+            # may still unlink its FIFOs, or another may be opening the pair.
+            # Both use the original path and tolerate it disappearing.
+            retired = self.directory + ".closing"
+            os.rename(self.directory, retired)
+            rmtree(retired)
 
 
 class _Streams:

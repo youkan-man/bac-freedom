@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, TypeVar
 
 from BAC0.core.devices.local.object import CharacterStringValueObject
@@ -17,14 +17,16 @@ from bacpypes3.local.multistate import (
 from bacpypes3.object import AccumulatorObject, DeviceObject, NetworkPortObject, Object
 from bacpypes3.primitivedata import ObjectIdentifier, ObjectType
 
-from ._changes import ChangeCallback
+from ._changes import ChangeCallback, has_value
 from ._worker import on_worker
-from .device import VirtualDevice
+from .device import PointSelection, VirtualDevice
 from .objects import (
+    PointDefinitions,
     build_point,
     native_units,
     next_instance,
     point_options,
+    prepare_points,
     resolve_objects,
     validate_instance,
 )
@@ -58,17 +60,20 @@ class ObjectFactory:
         objects = self._device.app.iter_objects()
         return iter(tuple(objects)) if self._worker else objects
 
+    @on_worker
+    def points(self) -> tuple[Object, ...]:
+        """Return native objects with a presentValue, excluding system objects."""
+        return tuple(obj for obj in self if has_value(obj))
+
     def add(self, obj: _T, *, writable: bool = True) -> _T:
         """Register an existing native instance without replacing it."""
         return self._device.add_object(obj, writable=writable)
 
-    def on_change(
-        self, point: Object | str | tuple[str | int, int], callback: ChangeCallback
-    ) -> int:
+    def on_change(self, point: PointSelection | None, callback: ChangeCallback) -> int:
         return self._device.on_change(point, callback)
 
-    def cancel_change(self, identifier: int) -> None:
-        self._device.cancel_change(identifier)
+    def cancel_change(self, identifier: int, *, drain: bool = False) -> None:
+        self._device.cancel_change(identifier, drain=drain)
 
     @on_worker
     def create(
@@ -108,35 +113,26 @@ class ObjectFactory:
         obj = cls(objectIdentifier=(cls.objectType, instance), objectName=name, **properties)
         return self.add(obj, writable=writable)
 
-    def _resolve(
-        self, definitions: Iterable[Mapping[str, Any]], *, strict: bool = True
-    ) -> list[dict[str, Any]]:
-        self._device._ensure_open()
-        app = self._device.app
-        return resolve_objects(
-            definitions, names=app.objectName, identifiers=app.objectIdentifier, strict=strict
-        )
-
     @on_worker
     def create_many(
-        self, definitions: Iterable[Mapping[str, Any]], *, strict: bool = False
+        self, definitions: PointDefinitions, *, strict: bool = False
     ) -> tuple[Object, ...]:
-        """Ignore irrelevant columns and default missing values. Identities stay mandatory."""
-        if isinstance(definitions, (Mapping, str, bytes)):
-            raise TypeError("create_many expects a sequence of object definitions")
-        specs = self._resolve(definitions, strict=strict)
-        objects = tuple(build_point(spec) for spec in specs)
+        """Register rows or a name-indexed template. Return native objects in input order."""
+        self._device._ensure_open()
+        app = self._device.app
+        prepared = prepare_points(
+            definitions, names=app.objectName, identifiers=app.objectIdentifier, strict=strict
+        )
         try:
-            for obj, spec in zip(objects, specs, strict=True):
-                self.add(obj, writable=spec["writable"])
+            for obj, writable in prepared:
+                self.add(obj, writable=writable)
         except BaseException:
             # An application may fail after inserting the current object.
-            app = self._device.app
-            for obj in reversed(objects):
+            for obj, _ in reversed(prepared):
                 if app.get_object_id(obj.objectIdentifier) is obj:
                     app.delete_object(obj)
             raise
-        return objects
+        return tuple(obj for obj, _ in prepared)
 
     many = create_many
 
@@ -153,7 +149,11 @@ class ObjectFactory:
         spec = dict(type=kind, name=name, value=value, instance=instance, writable=writable)
         for field in properties.keys() & point_options(kind):
             spec[field] = properties.pop(field)
-        resolved = self._resolve([spec])[0]
+        self._device._ensure_open()
+        app = self._device.app
+        (resolved,) = resolve_objects(
+            [spec], names=app.objectName, identifiers=app.objectIdentifier
+        )
         return self.add(build_point(resolved, **properties), writable=writable)
 
     def accumulator(

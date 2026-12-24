@@ -7,12 +7,12 @@ import inspect
 import logging
 import os
 import weakref
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, field
 from itertools import count
 from multiprocessing import AuthenticationError
 from queue import Empty, SimpleQueue
-from threading import Thread
+from threading import Event, Thread
 
 from bacpypes3.apdu import Error
 from bacpypes3.app import Application
@@ -24,6 +24,7 @@ from ._worker import WorkerStopped, caller_callback, caller_future
 from .device import VirtualDevice
 from .factory import ObjectFactory
 from .lab import Lab
+from .objects import point_rows
 
 _TYPES = (Lab, VirtualDevice, ObjectFactory, Application, Object)
 _SCHEDULED = {"write", "i_am", "discover", "disconnect"}
@@ -81,11 +82,16 @@ class Channel:
     def connect(self):
         return connect(self.address, self.key)
 
-    def exchange(self, target, name, args=(), kwargs=None):
+    def exchange(self, target, name, args=(), kwargs=None, *, cancelled=None):
         try:
             with self.connect() as connection:
                 connection.send((target, name, args, kwargs or {}))
-                ok, result = connection.recv()
+                # A long wait can outlive the pipe's idle timeout. A heartbeat
+                # also gives a cancelled caller a chance to close its own pipe.
+                while (response := connection.recv()) is None:
+                    if cancelled is not None and cancelled.is_set():
+                        return
+                ok, result = response
         except (OSError, EOFError, AuthenticationError) as exc:
             raise WorkerStopped() from exc
         if not ok:
@@ -120,6 +126,9 @@ class Reference:
             return self._subscribe
         if name == "on_change" and _TYPES[self._kind] in (VirtualDevice, ObjectFactory):
             return self._on_change
+        if name == "watch" and _TYPES[self._kind] is VirtualDevice:
+            # The context and callback stay in the subscribing process.
+            return VirtualDevice.watch.__get__(self)
         if callable(member):
             return _Method(self, name)
         return self._channel.exchange(self._token, name)
@@ -183,11 +192,34 @@ class _Method:
     ref: Reference
     name: str
 
+    def submit_wait(self, args, kwargs):
+        cancelled = Event()
+        pending = _background(
+            self.ref._channel.exchange,
+            (self.ref._token, self.name, args, kwargs),
+            {"cancelled": cancelled},
+        )
+        pending.add_done_callback(lambda _: cancelled.set())
+        return pending
+
+    async def _wait(self, args, kwargs):
+        return await asyncio.wrap_future(self.submit_wait(args, kwargs))
+
     def sync(self, *args, **kwargs):
+        # Iterators cannot cross a process boundary. Consume them in the caller.
+        if self.name == "device" and "objects" in kwargs:
+            kwargs["objects"] = list(point_rows(kwargs["objects"]))
+        if self.name in ("many", "create_many"):
+            if args:
+                args = (list(point_rows(args[0])), *args[1:])
+            elif "definitions" in kwargs:
+                kwargs["definitions"] = list(point_rows(kwargs["definitions"]))
         return self.ref._channel.exchange(self.ref._token, self.name, args, kwargs)
 
     def __call__(self, *args, **kwargs):
         cls = _TYPES[self.ref._kind]
+        if self.name == "wait_for_value":
+            return self._wait(args, kwargs)
         if inspect.iscoroutinefunction(getattr(cls, self.name)):
             return asyncio.to_thread(self.sync, *args, **kwargs)
         if cls is VirtualDevice and self.name in _SCHEDULED:
@@ -225,9 +257,13 @@ class ProcessClient:
         return self.channel.exchange(0, "@call", (fn, *args), kwargs)
 
     def submit(self, fn, /, *args, **kwargs):
+        if isinstance(fn, _Method) and fn.name == "wait_for_value":
+            return fn.submit_wait(args, kwargs)
         return _background(self.call, (fn, *args), kwargs)
 
     async def invoke(self, fn, /, *args, **kwargs):
+        if isinstance(fn, _Method) and fn.name == "wait_for_value":
+            return await fn(*args, **kwargs)
         return await asyncio.to_thread(self.call, fn, *args, **kwargs)
 
     def request_device(self, **options):
@@ -295,6 +331,16 @@ class Gateway:
                     return
                 if name == "@running":
                     result = self.worker.running
+                elif name == "wait_for_value":
+                    pending = self.worker.submit(self._run, token, name, args, kwargs)
+                    try:
+                        while not wait([pending], timeout=0.5).done:
+                            if connection.poll():
+                                return
+                            connection.send(None)
+                        result = pending.result()
+                    finally:
+                        pending.cancel()
                 else:
                     result = self.worker.call(self._run, token, name, args, kwargs)
                 connection.send((True, result))
@@ -363,7 +409,7 @@ class Gateway:
                 raise ValueError("reference belongs to a different service")
             return self._objects[value._token]
         if isinstance(value, dict):
-            return {k: self._resolve(v) for k, v in value.items()}
+            return {self._resolve(k): self._resolve(v) for k, v in value.items()}
         if type(value) in (list, tuple):
             return type(value)(self._resolve(v) for v in value)
         return value

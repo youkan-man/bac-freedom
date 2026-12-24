@@ -67,6 +67,36 @@ python examples/shared_devices.py
 
 ## ポイントを作成して値を読み書きする
 
+デバイスとポイントを一度に作るには、ポイント名をキーにした辞書を `objects` に渡します。初期値は省略できます。同じ辞書から作ったデバイスも値とインスタンスを個別に持ちます。
+
+```python
+from bacfreedom import BacnetService
+
+points = {
+    "Room": {"type": "analog-input", "units": "degreesCelsius"},
+    "Run": "binary-value",
+    "Pulses": "accumulator",
+}
+
+with BacnetService() as service:
+    a = service.create_device(name="AHU-A", objects=points)
+    b = service.create_device(name="AHU-B", objects=points)
+    before = a.get_values()
+    a.set_values(Room=21.5, Run=True)
+    a.add_pulses("Pulses", 3)
+    print(a.get_values("Room", "Pulses"))  # {'Room': 21.5, 'Pulses': 3}
+    assert b.get_values() == before
+    a.set_values(before)
+```
+
+`get_values()` は全ポイントの実効値を登録順で返します。`set_values()` には名前付き引数や辞書を渡せます。優先度の高い指令が有効な間は、その指令が実効値に反映されます。[一括操作の実行例](examples/batch_points.py) では、変更通知を受け取りながら指令を解除し、`await a.wait_for_value("Setpoint", 22.0, timeout=2)` で反映を確認します。
+
+```bash
+python examples/batch_points.py
+```
+
+### ポイントのインスタンスを直接使う
+
 各デバイスの `device.objects` で作成すると、そのデバイスへ即時に登録されます。戻り値は BAC0 または BACpypes3 の標準オブジェクトです。これを変数に保持しておくと、アドレスやポイント番号を組み立てずに、別の仮想デバイスからも読み書きできます。
 
 ```python
@@ -159,13 +189,13 @@ with BacnetService() as service:
             {"type": "accumulator", "name": "Pulses", "states": 3},
         ]
     )
-    tokens = [device.on_change(p, changed) for p in (room, count)]
-    device.set_value(room, 21.5)
-    device.add_pulses(count, 17)
-    input("外部クライアントから Room を変更できます。Enter で終了 ")
-    for token in tokens:
-        device.cancel_change(token)
+    with device.watch(changed, room, count):
+        device.set_value(room, 21.5)
+        device.add_pulses(count, 17)
+        input("外部クライアントから Room を変更できます。Enter で終了 ")
 ```
+
+対象を省略した `with device.watch(changed):` は監視中に追加されたポイントも追跡します。`with` を抜けると例外時も登録を解除します。手動で解除する場合は `token = device.on_change([room, count], changed)` と `device.cancel_change(token)` を使えます。
 
 外部クライアントからの書き込みも含め、実際の `presentValue` が変わったときに順番に通知します。登録直後や同じ値の再設定では呼び出しません。[コールバックの実行と解除](docs/configuration.md#値変更のコールバック) も参照してください。
 

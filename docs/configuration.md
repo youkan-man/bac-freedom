@@ -120,7 +120,7 @@ lab = Lab(
 | `async with Lab(...) as lab` | 起動と終了をまとめて管理 |
 | `await lab.start()` | 明示的な起動 |
 | `await lab.aclose()` | 子デバイス・仮想ネットワーク・UDP 入口の終了 |
-| `lab.device(device_id=..., mac=..., name=..., network=..., key=...)` | 仮想デバイスを作成。`device_id` の省略・`None` は自動割当て |
+| `lab.device(device_id=..., mac=..., name=..., network=..., key=..., objects=...)` | 仮想デバイスと初期ポイントを作成。`device_id` の省略・`None` は自動割当て |
 | `lab.get(key_or_device_id)` | キーまたは Device instance から検索 |
 | `lab.devices` | 現在のデバイス一覧 |
 | `await lab.remove_device(device)` | 指定したデバイスだけを終了 |
@@ -162,6 +162,11 @@ Python API では `mac` も省略できます。その場合は、決定した I
 |---|---|
 | `device.get_value(point)` | 所有デバイスで `point.presentValue` を直接取得 |
 | `device.set_value(point, 22.0)` | 所有デバイスで標準のセッターを呼び出す。入力の模擬値も更新可能 |
+| `device.get_values()` | 全ポイントの実効値を登録順にまとめた辞書。キーはポイント名 |
+| `device.get_values("Room", point, ("binary-value", 1))` | 指定したポイントの実効値を取得。同じポイントは最初の1回だけ含む |
+| `device.set_values(Room=21.5, Run=True)` | 複数ポイントを一括更新し、更新対象の実効値を辞書で返す |
+| `device.set_values({point: 22.0, ("binary-value", 1): False})` | オブジェクト、名前、識別子をキーにして更新 |
+| `await device.wait_for_value(point, 22.0, timeout=2)` | 実効値が指定値と一致するまで待ち、その値を返す。既に一致していればすぐに返す |
 | `await client.read_value(point)` | 登録先へ ReadProperty を送り、現在の `presentValue` を取得 |
 | `await client.write_value(point, 24.0, priority=8)` | 登録先へ WriteProperty を送る。優先度は省略可能 |
 | `await client.release_value(point, priority=8)` | 指定した優先度の指令を BACnet の Null で解除。省略時は 16 |
@@ -172,14 +177,24 @@ Python API では `mac` も省略できます。その場合は、決定した I
 
 優先度制御に対応するポイントでは、1 が最優先で 16 が最低です。標準の出力では `set_value` と優先度を省略した `write_value` は優先度 16 で動作します。優先度 8 の指令中に `set_value(point, 22.0)` を呼んでも、8 の指令が優先されます。8 を解除すると次の有効な指令が反映され、全て解除すると `relinquishDefault` に戻ります。読み取り専用のポイントへの遠隔書き込みは `writeAccessDenied` になります。
 
+### 一括操作と待機
+
+`get_values` と `set_values` はデバイス内の操作です。サービスの専用ループで各呼び出しを一度に処理します。`points.many(...)` の戻り値をそのまま `device.get_values(作成したタプル)` に渡せます。引数の省略で全件、空リストの指定で0件です。
+
+`set_values` は、全件の参照先、重複、型変換、積算計の上限と多状態の範囲を確認してから、指定順に `set_value` を呼びます。独自のセッターが更新途中に例外を出した場合、反映済みの値は残ります。`before = device.get_values()` で保存した値を `device.set_values(before)` で再設定できます。保存対象は実効値だけです。優先度配列や積算計の換算途中の端数は復元しません。
+
+`wait_for_value` は指定値をポイントの標準型に変換して一致を判定します。既定の待ち時間は5秒です。正の有限秒を指定でき、期限を過ぎると `asyncio.TimeoutError`、ポイントやデバイスが削除されると `ApplicationNotStarted` になります。完了、タイムアウト、キャンセル時に待機用の監視を解除します。同期コードからは `service.call(device.wait_for_value, "Run", True, timeout=2)` を使えます。
+
 ### 値変更のコールバック
 
 `token = device.on_change(point, callback)` で登録し、`device.cancel_change(token)` で解除します。`device.objects.on_change` と `device.objects.cancel_change` も同じ登録先を使います。ポイントは登録済みのオブジェクト、名前、または `("analog-value", 1)` で指定できます。
 
+- 複数ポイントには `device.on_change([room, "Run"], callback)`、全ポイントには `device.on_change(None, callback)` を使います。全ポイントを選んだ場合は追加されたポイントも監視します。対象を指定した場合はそのインスタンスだけを監視し、重複はまとめます。
+- `with device.watch(callback, room, "Run"):` はブロック終了時に登録を解除します。`with device.watch(callback):` で全ポイントを監視できます。解除までに受け付けた通知は引き続き非同期で処理します。手動で解除するときも `device.cancel_change(token, drain=True)` で同じ動作になります。既定の手動解除では保留中の通知を打ち切ります。
 - `callback(point, old, new)` に対象のオブジェクト、変更前の値、変更後の値を渡します。同期関数と `async def` の両方に対応します。各登録の通知は非同期に順番に届き、登録時の初期値は通知しません。
 - ローカル操作、BACnet の WriteProperty・WritePropertyMultiple、指令解除で実際の値が変わると通知します。拒否された要求や優先度の低い指令で値が変わらなければ通知しません。失敗したコールバックはログに残し、次の変更を引き続き受け取ります。
 - BACpypes3 の標準監視機能を使います。これを持たない `AccumulatorObject` などでは `set_value`、`add_pulses`、BACnet 書き込みの完了時に値を比較します。生の `presentValue` への直接代入だけは登録中に50ミリ秒間隔で確認するため、短時間の中間値を取りこぼすことがあります。連続更新には `device.set_value` または `device.add_pulses` を使ってください。
-- ポイント削除時とデバイス終了時に登録を解除します。処理中の通知を待ちたい場合は終了前にコールバックからイベントなどで完了を知らせてください。BACnet の COV 購読は別途 `device.cov` で行います。
+- ポイントを削除するとそのインスタンスを監視対象から外し、デバイス終了時に全登録を解除します。処理中の通知を待ちたい場合は終了前にコールバックからイベントなどで完了を知らせてください。[実行例](../examples/batch_points.py) は `asyncio.Queue` で通知を受け取ります。BACnet の COV 購読は別途 `device.cov` で行います。
 
 ### オブジェクトの登録
 
@@ -203,10 +218,27 @@ Python API では `mac` も省略できます。その場合は、決定した I
 
 `points["Room"]`、`points["analog-input", 1]`、`points["analogInput", 1]` で登録したインスタンスを参照できます。番号・名前は Application の現在の登録内容を使います。`for obj in points` では Device と Network Port も含めて列挙します。
 
-`points.create_many(definitions)` と `points.many(definitions)` は登録した標準オブジェクトを入力順のタプルで返します。定義は変更せず、同じリストを複数台に適用できます。
+`device.objects.points()` は Device と Network Port を除き、`presentValue` のある標準オブジェクトをタプルで返します。`points.create_many(definitions)` と `points.many(definitions)` はその呼び出しで登録した標準オブジェクトを入力順のタプルで返します。
+
+Python の `objects=` と `many()` は、従来の定義行のリストに加えて、名前をキーにした辞書を受け取ります。値には型名またはオプションの辞書を指定します。共通の辞書やリストは変更しないため複数台に再利用できます。JSON ファイルの `objects` は引き続き配列で指定します。
+
+```python
+from bacfreedom import PointDefinitions
+
+common: PointDefinitions = {
+    "Run": "binary-value",
+    "Meter": {"type": "accumulator", "max_pres_value": 9999},
+}
+a = lab.device(name="A", objects=common)
+b = lab.device(name="B", objects=common)
+extra = a.objects.many({"Alarm": "binary-input", "Label": "characterstring-value"})
+print(a.get_values(extra))
+```
+
+`Lab.device`、`service.create_device`、`await service.create_device_async`、パッチ適用中の `BAC0.start(shared=lab, ...)` で同じ `objects=` と `strict=` を指定できます。初期ポイントはデバイスを公開する前に登録します。型ヒントには `bacfreedom` の `PointKind`（型名）、`PointDefinitions`（一括定義）、`PointSelection`（監視・取得対象）を使えます。
 
 - 既定では未知の列、種類に合わない項目、無効なオプションを無視します。`value` が省略・`None`・不正な値なら個別作成時と同じ初期値になります。多状態の `states` がない場合は2状態とし、指定された初期値が3〜65535ならその番号まで状態を用意します。
-- `type` と `name` は必須です。重複や不正な `instance` はエラーです。登録に失敗した場合は、その呼び出しで追加した分だけを取り消します。
+- 定義行には `type` と `name` が必要です。名前をキーにした辞書ではキーが `name` になります。キーと異なる名前、重複、不正な `instance` はエラーです。登録に失敗した場合は、その呼び出しで追加した分だけを取り消します。
 - `strict=True` は CLI と同じ [objects](#objects) の検証を行います。初期値の誤りや未知の項目を検出したい場合に使います。
 
 その他の標準クラスも、`create()` にクラスとコンストラクタ引数を渡して登録できます。作成済みのインスタンスには `add()` を使います。

@@ -101,6 +101,7 @@ with BacnetService() as service:
 いずれも関数と引数を分けて渡します。非同期関数も専用ループ上で呼び出します。`result(timeout=...)` のタイムアウトは待機を打ち切ります。処理自体をキャンセルする場合は `pending.cancel()` を呼んでください。開始済みの書き込みは取り消せない場合があります。
 
 - ポイントは同じ BAC0／BACpypes3 オブジェクトです。別スレッドで `point.presentValue` を直接変更すると、サービスの制御を通りません。`device.set_value(point, value)` を使ってください。ネイティブ API を直接扱う処理は関数にまとめて `service.call()` または `service.invoke()` に渡せます。
+- 一括操作は `service.create_device(key="ahu", objects={"Room": "analog-input", "Run": "binary-value"})`、`device.set_values(Room=21.5, Run=True)`、`device.get_values()` の各呼び出しで専用ループへの依頼が1回です。非同期の利用側では `await service.create_device_async(...)`、`await service.invoke(device.set_values, Room=21.5, Run=True)`、`await service.invoke(device.get_values)` を使えます。
 - 複数の同期操作を途中で他の呼び出しに割り込まれずに実行するには、短い同期関数にまとめて渡します。非同期処理は `await` の間に他の通信も進みます。専用スレッド内で同じサービスに同期関数を渡した場合は、その場で実行します。未完了の Future を専用スレッドが同期的に待って循環する場合は `RuntimeError` を返します。非同期関数には `await service.invoke(...)` を使ってください。
 - `device.write()`、`device.i_am()`、`device.discover()`、`device.disconnect()` は、呼び出し元にイベントループがあればそこで await できる Future を、同期スレッドでは `concurrent.futures.Future` を返します。
 - `device.cov(..., callback=...)` の通知は、登録時に実行中のイベントループがあればそのループで順番に届きます。登録したループを閉じる前に `device.cancel_cov(id)` を呼んでください。同期スレッドからの登録では専用ループがコールバックを実行するので、短時間で処理してください。
@@ -143,7 +144,8 @@ if __name__ == "__main__":
 ```
 
 - 起動した親が UDP ソケット、Lab、デバイス、ネイティブの BAC0／BACpypes3 オブジェクトを所有します。子からの操作はローカルの名前付きパイプで親の専用ループに渡します。プロセス間通信のために TCP／UDP ポートを追加する必要はありません。
-- 子にはサービスを渡し、既存のデバイスやポイントは `service.get_device(key).objects[name]` で取得します。子が受け取るのは親の実体を指す参照です。親のオブジェクトや asyncio タスクを直接プロセス間で受け渡すことはできません。値の更新には `set_value()`、`add_pulses()`、`write_value()` を使います。
+- 子にはサービスを渡し、既存のデバイスやポイントは `service.get_device(key).objects[name]` で取得します。子が受け取るのは親の実体を指す参照です。親のオブジェクトや asyncio タスクを直接プロセス間で受け渡すことはできません。値の更新には `set_value()`、`set_values()`、`add_pulses()`、`write_value()` を使います。
+- 子からも `with device.watch(callback):` と `await device.wait_for_value("Run", True, timeout=10)` を使えます。監視は1グループで1つの通信経路を使い、コールバックは登録した子で実行します。待機の判定は親で行います。子が待機をキャンセルした場合、親が通信の終了を検出して監視を解除するまで少し時間がかかります。
 - 子の `await service.create_device_async(...)`、`await reader.read_value(point)`、`await service.discover()` も同じ親を利用します。COV コールバックは購読を登録した子プロセスで実行します。子を終了する前に `cancel_cov()` を呼んでください。
 - 子での `close()` はその子の利用を終了します。親を停止すると共有も終了します。親が再起動した場合は、新しいサービス参照を子に渡してください。独立した試験環境が必要な場合は、別のポートを指定して各プロセス内でサービスを作成します。
 - 同じアプリケーションの信頼できるプロセスだけで共有してください。プロセス間の引数と戻り値は Python の pickle を利用します。`call()`、`submit()`、`invoke()` には共有したデバイスのメソッドや、親からインポートできる関数を渡せます。

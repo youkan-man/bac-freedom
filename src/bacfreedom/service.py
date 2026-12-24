@@ -25,6 +25,7 @@ from ._process import ProcessClient, track
 from ._worker import Worker, WorkerStopped
 from .device import VirtualDevice
 from .lab import Lab
+from .objects import PointDefinitions
 from .transport import register_app_routes
 
 _P = ParamSpec("_P")
@@ -72,6 +73,8 @@ class BacnetServiceProtocol(Protocol):
         key: str | None = None,
         vendor_id: int = 999,
         description: str = "",
+        objects: PointDefinitions = (),
+        strict: bool = False,
         timeout: float = 5.0,
     ) -> VirtualDevice: ...
 
@@ -85,6 +88,8 @@ class BacnetServiceProtocol(Protocol):
         key: str | None = None,
         vendor_id: int = 999,
         description: str = "",
+        objects: PointDefinitions = (),
+        strict: bool = False,
     ) -> VirtualDevice: ...
 
     def get_device(self, key_or_device_id: str | int) -> VirtualDevice: ...
@@ -321,6 +326,8 @@ class BacnetService:
         key: str | None = None,
         vendor_id: int = 999,
         description: str = "",
+        objects: PointDefinitions = (),
+        strict: bool = False,
         timeout: float = 5.0,
     ) -> VirtualDevice:
         """Wait for a local registration, withdrawing it if the worker stalls."""
@@ -335,6 +342,8 @@ class BacnetService:
             key=key,
             vendor_id=vendor_id,
             description=description,
+            objects=objects,
+            strict=strict,
         )
         try:
             return request.result(timeout=timeout)
@@ -356,6 +365,8 @@ class BacnetService:
         key: str | None = None,
         vendor_id: int = 999,
         description: str = "",
+        objects: PointDefinitions = (),
+        strict: bool = False,
     ) -> VirtualDevice:
         """Register a device without blocking the caller's event loop."""
         worker = self._active()
@@ -367,6 +378,8 @@ class BacnetService:
             key=key,
             vendor_id=vendor_id,
             description=description,
+            objects=objects,
+            strict=strict,
         )
         return await asyncio.wrap_future(request)
 

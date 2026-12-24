@@ -39,7 +39,7 @@ from bacpypes3.service.device import WHO_HAS_TIMEOUT, WHO_IS_TIMEOUT
 from bacpypes3.vlan import VirtualNetwork
 
 from ._broadcast import BroadcastTransport
-from ._changes import ValueListener
+from ._changes import ValueListener, has_value
 from ._worker import Worker, on_worker, scheduled
 
 
@@ -100,21 +100,24 @@ class _ManagedApplication(Application):
         super().add_object(obj)
         if not writable:
             self._read_only.add(obj)
+        if self._listeners and has_value(obj):
+            for listener in self._listeners.values():
+                if listener.follow:
+                    listener.add(obj)
 
     @on_worker
     def delete_object(self, obj: Object) -> None:
         super().delete_object(obj)
         self._read_only.discard(obj)
         for identifier, listener in tuple(self._listeners.items()):
-            if listener.point is obj:
+            if listener.remove(obj):
                 self._listeners.pop(identifier).close()
 
     def _check_changes(self, obj: Object | None) -> None:
-        if not self._listeners or hasattr(obj, "_property_monitors"):
+        if obj is None or not self._listeners or hasattr(obj, "_property_monitors"):
             return
         for listener in self._listeners.values():
-            if listener.point is obj:
-                listener.check()
+            listener.check(obj)
 
     def _write_error(
         self, oid: ObjectIdentifier, prop: PropertyIdentifier, value: Any
@@ -682,6 +685,7 @@ class SharedTransport:
         network: int | None = None,
         vendor_id: int = 999,
         description: str = "",
+        points: tuple[tuple[Object, bool], ...] = (),
     ) -> Application:
         self._check_running()
         network = self.network if network is None else network
@@ -715,6 +719,13 @@ class SharedTransport:
                 _virtual_port(network, mac, self._vlans[network].name, 1),
             ]
         )
+        try:
+            for point, writable in points:
+                app.add_object(point, writable=writable)
+        except BaseException:
+            # This app is not yet visible in the router or the lab.
+            app.close()
+            raise
         app._router = self
         self._children[app] = (network, mac, device_id)
         return app

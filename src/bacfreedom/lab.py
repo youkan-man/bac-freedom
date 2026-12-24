@@ -14,6 +14,7 @@ from .identity import (
     validate_device_id,
     validate_network,
 )
+from .objects import PointDefinitions, prepare_points
 from .transport import SharedTransport
 
 if TYPE_CHECKING:
@@ -101,6 +102,8 @@ class Lab:
         key=None,
         vendor_id=999,
         description="",
+        objects: PointDefinitions = (),
+        strict: bool = False,
     ) -> VirtualDevice:
         self._ensure_open()
         network = self.network if network is None else validate_network(network)
@@ -142,6 +145,7 @@ class Lab:
             raise ValueError(f"duplicate BACnet address: {identity.address}")
         if key is not None and key in self._keys:
             raise ValueError(f"duplicate key: {key!r}")
+        points = prepare_points(objects, names=(name, "NetworkPort-1"), strict=strict)
         app = self._transport.create_application(
             device_id=device_id,
             mac=mac,
@@ -149,6 +153,7 @@ class Lab:
             network=network,
             vendor_id=vendor_id,
             description=description,
+            points=points,
         )
         device = VirtualDevice(self, app, identity)
         self._devices[device_id] = device
