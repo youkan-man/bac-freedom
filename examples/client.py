@@ -6,6 +6,7 @@ Then run:  python examples/client.py --endpoint 127.0.0.1:47808
 
 import argparse
 import asyncio
+import socket
 from ipaddress import IPv4Interface
 
 import BAC0
@@ -20,6 +21,12 @@ async def main(endpoint: str, ip: str, port: int, broadcast_port: int | None) ->
     interface = IPv4Interface(ip)
     if broadcast_port is not None and interface.network.prefixlen >= 31:
         raise ValueError("use --ip with a subnet prefix for broadcast discovery")
+    if port == 0:
+        # BAC0 treats zero as 47808, which the local service normally owns.
+        # Resolve an ephemeral source port before handing the address to BAC0.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind((str(interface.ip), 0))
+            port = probe.getsockname()[1]
     install_patch()
     BAC0.log_level("error", log_this=False)
     try:
@@ -72,6 +79,8 @@ if __name__ == "__main__":
         help="send a local broadcast to this port (default 47808)",
     )
     parser.add_argument("--ip", default="127.0.0.1/8", help="local client IPv4/broadcast prefix")
-    parser.add_argument("--port", type=int, default=47809, help="local client UDP port")
+    parser.add_argument(
+        "--port", type=int, default=47809, help="local client UDP port (0 selects a free port)"
+    )
     args = parser.parse_args()
     asyncio.run(main(args.endpoint, args.ip, args.port, args.broadcast))

@@ -1,5 +1,6 @@
 """External clients start with no route table and no access to the service registry."""
 
+import errno
 import socket
 import subprocess
 import sys
@@ -114,7 +115,16 @@ def test_receive_broadcast_requires_explicit_boolean():
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux loopback broadcast")
 def test_separate_bac0_process_finds_factory_points_without_router_ip(udp_port):
     settings = BacnetSettings(port=udp_port)
-    with BacnetService(settings) as service:
+    with (
+        BacnetService(settings) as service,
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy,
+    ):
+        # --port 0 must work even if BAC0's fallback port is already in use.
+        try:
+            busy.bind(("127.0.0.1", 47808))
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
         _create_devices(service)
         result = subprocess.run(
             [sys.executable, "examples/client.py", "--port", "0", "--broadcast", str(udp_port)],
